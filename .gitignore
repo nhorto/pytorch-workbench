@@ -5,3 +5,4 @@ __pycache__/
 *.wb-tmp
 runs/
 .wb/
+.claude/
