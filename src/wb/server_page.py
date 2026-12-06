@@ -41,12 +41,12 @@ DEBUG_PAGE = """<!doctype html>
   <form id="edit">
     <label>Operation <select name="op">
       <option value="set">Set argument</option><option value="add">Add layer</option>
-      <option value="remove">Remove layer</option><option value="rename">Rename layer</option>
+      <option value="remove">Remove layer</option><option value="rename">Rename layer</option><option value="move">Move layer</option>
     </select></label>
-    <label data-ops="set remove rename">Layer path <input name="path" value="conv2"></label>
+    <label data-ops="set remove rename move">Layer path <input name="path" value="conv2"></label>
     <label data-ops="set">Parameter <input name="param" value="out_channels"></label>
     <label data-ops="set">Python value <input name="value" value="64"></label>
-    <label data-ops="add">After layer <input name="after" value="conv1"></label>
+    <label data-ops="add move">After layer <input name="after" value="conv1"></label>
     <label data-ops="add">Layer type <input name="type_name" value="BatchNorm2d"></label>
     <label data-ops="add">Arguments (JSON) <input name="args" placeholder='{"eps": "1e-5"}'></label>
     <label data-ops="add">Name (optional) <input name="name"></label>

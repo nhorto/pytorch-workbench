@@ -157,7 +157,7 @@ local machine you can disable the check with `--no-token`. The server executes t
 | `GET /api/probe` | Optional `digit`, `weights=RUN@STEP` and `max_channels` query parameters → probe report |
 
 Edit arguments are `{path, param, value}` for `set`, `{after, type_name, args?, name?}` for
-`add`, `{path}` for `remove`, and `{path, new_name}` for `rename`. String values are Python
+`add`, `{path}` for `remove`, `{path, new_name}` for `rename`, and `{path, after}` for `move`. String values are Python
 expressions. A dry run returns the proposed code and keeps the current version. Versions are
 SHA-256 hashes of the file's bytes, including any BOM and line endings. Stale writes return
 HTTP 409 with `{error, version}`.

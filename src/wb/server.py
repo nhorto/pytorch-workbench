@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 from libcst import ParserSyntaxError
 
 from .describe import describe
-from .edits import insert_layer, remove_layer, rename_layer, set_arg
+from .edits import insert_layer, move_layer, remove_layer, rename_layer, set_arg
 from .history import History, Snapshot, VersionConflict
 from .runs import RunStore, _valid_name, clean, parse_iso, restore
 from .runs_cli import compare_data
@@ -23,7 +23,8 @@ from .train import TrainConfig
 
 log = logging.getLogger(__name__)
 DEBOUNCE = 0.15
-EDITS = {"set": set_arg, "add": insert_layer, "remove": remove_layer, "rename": rename_layer}
+EDITS = {"set": set_arg, "add": insert_layer, "remove": remove_layer, "rename": rename_layer,
+         "move": move_layer}
 
 
 class NotFound(Exception):
@@ -482,7 +483,11 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
         op: Literal["rename"]
         new_name: str
 
-    Edit = Annotated[SetBody | AddBody | RemoveBody | RenameBody, Field(discriminator="op")]
+    class MoveBody(RemoveBody):
+        op: Literal["move"]
+        after: str
+
+    Edit = Annotated[SetBody | AddBody | RemoveBody | RenameBody | MoveBody, Field(discriminator="op")]
     edit_adapter = TypeAdapter(Edit)
 
     class RestoreBody(VersionBody):

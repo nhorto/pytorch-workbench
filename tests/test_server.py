@@ -241,3 +241,10 @@ def test_real_training_stream_and_restore(client, model_file):
     assert model_file.read_bytes() == MODEL.encode()
     assert model_file.with_suffix(".safetensors").is_file()
     assert client.get("/api/history").json()[-1]["source"] == "restore"
+
+
+def test_move_edit(client, model_file):
+    result = edit(client, op="move", path="dropout", after="fc1")
+    assert result["written"] and any(n["text"].startswith("moved dropout") for n in result["notes"])
+    code = model_file.read_text(encoding="utf-8")
+    assert code.index("self.fc1 = ") < code.index("self.dropout = ")
