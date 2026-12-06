@@ -249,14 +249,6 @@ function M.discover(file, cb)
   end, M.check_timeout)
 end
 
---- The record for a file's server if it is known to be live (no I/O).
-function M.live(file)
-  local rec = M.servers[M.discovery_path(file)]
-  if rec and rec.state == "live" and same_file(rec.info.file, file) then
-    return rec
-  end
-end
-
 -- live sync (SSE) ---------------------------------------------------------------------------
 
 --- Parse one SSE block ("event: x\ndata: {...}"). Returns { event = name, data = table } or nil.

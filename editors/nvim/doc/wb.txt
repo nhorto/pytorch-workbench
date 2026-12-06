@@ -9,7 +9,8 @@ CONTENTS                                                         *wb-contents*
   4. Commands ................................ |wb-commands|
   5. Configuration ........................... |wb-config|
   6. Highlights .............................. |wb-highlights|
-  7. Lua API and the server seam ............. |wb-api|
+  7. Working with wb serve ................... |wb-server|
+  8. Lua API ................................. |wb-api|
 
 ==============================================================================
 1. INTRODUCTION                                                     *wb-intro*
@@ -47,8 +48,9 @@ and that contain a class deriving from an nn.Module.
 typing. Only one job runs per buffer; a request made meanwhile is queued, and
 a result for text that has changed since (|b:changedtick|) is dropped.
 
-Each run starts Python and imports torch, which takes a few seconds the first
-time. "wb: loading…" is shown once.
+Without a server, each run starts Python and imports torch, which takes a few
+seconds. "wb: loading…" is shown once. With `wb serve` running for the file,
+inspects take milliseconds (|wb-server|).
 
 What is drawn:
   - forward() lines: the output shape as virtual text, e.g. `→ [32, 12, 12]`.
@@ -94,6 +96,15 @@ What is drawn:
 
 :Wb toggle              Turn automatic inspect on or off.
 
+:Wb server                                                       *:Wb-server*
+                        Say which transport the buffer uses: "connected to
+                        http://127.0.0.1:8765 (live sync on)" or "using the
+                        CLI (...)" with the reason.
+
+:Wb sync                                                           *:Wb-sync*
+                        Put the server's current code into the buffer, even
+                        over unsaved changes (|u| brings them back).
+
 All commands complete with <Tab>: subcommands, layer paths, `layer.param`
 names (all constructor parameters), the current value, torch.nn types and
 the --after / --arg arguments of :Wb add.
@@ -126,7 +137,8 @@ Defaults: >lua
       notify_loading = true,
       arrow = "→",
       float = { border = "rounded" },
-      transport = nil,       -- see |wb-api|
+      transport = "auto",    -- "auto" | "server" | "cli" | a table, see
+                             -- |wb-server| and |wb-transport|
     })
 <
 ==============================================================================
@@ -144,7 +156,39 @@ All are defined with `default = true`, so your colorscheme or config wins.
   *hl-WbFloatDefault* `:Wb layer` arguments left at their default (Comment)
 
 ==============================================================================
-7. LUA API AND THE SERVER SEAM                                        *wb-api*
+7. WORKING WITH WB SERVE                                           *wb-server*
+
+When `wb serve -f model.py` is running (for the GUI, say), the plugin talks
+to it instead of starting the CLI for every request. Torch stays loaded in
+the server, so an inspect takes milliseconds instead of seconds.
+
+Finding it: `wb serve` writes .wb/server.json next to the model while it
+listens ({url, pid, token, file, started}; user-only permissions) and
+removes it when it stops. With `transport = "auto"` (the default) the plugin
+looks for that file next to the buffer's file, checks that the pid is alive
+and that GET /api/model answers for the same file. Otherwise, or as soon as
+the server stops answering, it uses the CLI. `"server"` uses only the server;
+`"cli"` never looks for one. Needs `curl` on $PATH.
+
+Requests: an inspect of an unmodified buffer is GET /api/model; a modified
+(unsaved) buffer is sent with POST /api/describe, which never touches the
+file. Edits are POST /api/edit with `dry_run` and the buffer's text as
+`code`: the server never writes the file for Neovim, the result goes into the
+buffer as hunks (|wb-apply|) and you save. The server sees the save.
+
+Live sync: the plugin follows the server's Server-Sent Events
+(`curl -N <url>/api/events`). When the file changes elsewhere (a GUI edit,
+another editor, an undo in the workbench):
+  - buffer without unsaved changes: the new code goes in as hunks, in one
+    undo step. |u| takes it back. The buffer stays unmodified and Neovim
+    treats the file as freshly read, so no "file changed" prompt follows.
+  - buffer with unsaved changes: nothing is touched; you get "wb: file
+    changed outside Neovim (GUI edit); :Wb sync to take it".
+Neovim's own saves come back as events too and are recognised.
+The stream stops when the buffer is wiped and when Neovim exits.
+
+==============================================================================
+8. LUA API                                                            *wb-api*
 
 require("wb").setup({opts})                                       *wb.setup()*
 
@@ -163,8 +207,16 @@ require("wb").apply({buf}, {code})                                *wb.apply()*
 require("wb").receive_model({msg})                        *wb.receive_model()*
     For code pushed by the workbench server, `{"type":"model", code,
     version}`: {msg} is { file = path (or buf = bufnr), code = ..., version =
-    ... }. Finds the loaded buffer for the file and applies the code with
-    |wb.apply()|. Returns the buffer, or nil if the file is not open.
+    ..., on_disk = bool }. Finds the loaded buffer for the file and applies
+    the code with |wb.apply()|. With on_disk (the code is what the file now
+    holds) the buffer is left unmodified. Returns the buffer, or nil if the
+    file is not open.
+
+require("wb").on_remote_model({msg})                    *wb.on_remote_model()*
+    Live sync's decision for a pushed { file, code, version, source }: apply
+    it (no unsaved changes), keep the buffer and warn (unsaved changes), or
+    nothing (same text, e.g. Neovim's own save). Returns the buffer and
+    "applied", "kept" or "same".
 
 require("wb").status({buf})                                      *wb.status()*
     A short string for a statusline: "wb: loading…", "wb: error" or
@@ -174,14 +226,15 @@ Transport                                                       *wb-transport*
 Everything that talks to the engine goes through lua/wb/transport.lua. A
 request is >lua
     { cmd = "inspect", args = { ... }, code = "<buffer>", file = "/abs/x.py",
-      json = true }
+      json = true, buf = 3, modified = false }
 <and the callback gets { ok = true, data = <the CLI's JSON> } (or text, for
-json = false) or { ok = false, error = "..." }, on the main loop.
+json = false) or { ok = false, error = "..." }, on the main loop, with
+`via = "server"` or `"cli"`.
 
-The default transport spawns `wb ... --stdin` per request. A long-lived
-server can replace it with any table that has the same run(req, cb): >lua
+The built-in transports are the CLI (`wb ... --stdin` per request) and the
+server (lua/wb/transport_server.lua, |wb-server|). Any table with the same
+run(req, cb) can replace them: >lua
     require("wb.transport").use({ run = function(req, cb) ... end })
-<or setup({ transport = ... }). The server's pushed edits go to
-|wb.receive_model()|. The WebSocket client is not part of the plugin yet.
+<or setup({ transport = ... }).
 
  vim:tw=78:ts=8:ft=help:norl:

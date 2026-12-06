@@ -671,6 +671,7 @@ test("server: a GUI edit lands in the unmodified buffer as hunks; u restores", f
   local orig = lines(buf)
   local before = seq(buf)
   vim.api.nvim_win_set_cursor(0, { 20, 4 })
+  local history = #gui("GET", "/api/history")
   local version = gui("GET", "/api/model").version
   local res = gui("POST", "/api/edit", { op = "set", path = "conv1", param = "out_channels", value = 8, base_version = version })
   ok(res.written, vim.inspect(res))
@@ -678,6 +679,11 @@ test("server: a GUI edit lands in the unmodified buffer as hunks; u restores", f
     return lines(buf)[9]:find("Conv2d(1, 8", 1, true) ~= nil
   end, "the GUI edit in the buffer")
   eq(lines(buf), apply.split(res.code), "buffer equals the file")
+  eq(apply.normalize(table.concat(read(srv.path), "\n")), apply.normalize(res.code), "the file is the GUI's")
+  vim.wait(800) -- the server's watcher would have seen a (non-identical) write from Neovim by now
+  local entries = gui("GET", "/api/history")
+  eq(#entries, history + 1, "only the GUI's edit in the server's history")
+  eq(entries[#entries].source, "gui")
   eq(seq(buf), before + 1, "one undo step")
   eq(vim.bo[buf].modified, false, "buffer matches the file")
   eq(vim.api.nvim_win_get_cursor(0), { 20, 4 }, "cursor stays")

@@ -59,7 +59,8 @@ Run `:helptags ~/pytorch-workbench/editors/nvim/doc` once to get `:help wb`.
   1152  (:Wb set fc1.in_features 1152)`.
 - Runs on `BufEnter`, `BufWritePost` and, debounced, while you type. It never blocks: each run is an
   async `wb inspect`, one at a time per buffer, and a result for text you've since changed is
-  thrown away. The first run imports torch (a few seconds); you'll see `wb: loading…` once.
+  thrown away. Without a server each run imports torch (a few seconds); you'll see
+  `wb: loading…` once. With `wb serve` running for the file it takes milliseconds (see below).
 - Only Python buffers with an `nn.Module` subclass are touched.
 
 ## Commands
@@ -74,6 +75,8 @@ Run `:helptags ~/pytorch-workbench/editors/nvim/doc` once to get `:help wb`.
 | `:Wb inspect` (or `:Wb`) | the `wb inspect` table in a scratch split (`q` closes) |
 | `:Wb refresh` | run inspect now |
 | `:Wb toggle` | automatic inspect on/off |
+| `:Wb server` | which transport the buffer uses: `connected to http://127.0.0.1:8765 (live sync on)` or `using the CLI (...)` |
+| `:Wb sync` | take the server's current code into the buffer, over unsaved changes (`u` brings them back) |
 
 Tab completes subcommands, layer paths, `layer.parameter` (every constructor parameter, not just
 the ones written), the current value, torch.nn types and `--after`/`--arg` names.
@@ -88,6 +91,41 @@ wb: conv2.out_channels: 32 → 64; ripple fc1.in_features: 32 * 6 * 6 → 64 * 6
 ```
 
 If you type while an edit is running, the edit is not applied (run it again).
+
+## With `wb serve` (the GUI's server)
+
+When `wb serve -f model.py` is running, the plugin uses it instead of spawning the CLI:
+
+- **Instant inspects.** Torch stays loaded in the server: on the test fixture an inspect takes
+  ~7 ms (saved buffer) or ~30 ms (unsaved buffer) instead of ~2.2 s.
+- **Live sync.** Edits made in the GUI, in another editor or by an undo in the workbench land in
+  the open buffer as minimal hunks, in one undo step (`u` takes them back). The buffer stays
+  unmodified and Neovim treats the file as freshly read, so no "file changed" prompt follows.
+  If the buffer has **unsaved changes**, nothing is touched and you get
+  `wb: file changed outside Neovim (GUI edit); :Wb sync to take it`.
+- **Edits never write the file behind your back.** `:Wb set` and friends ask the server for a dry
+  run on the buffer's text (saved or not) and apply the result as hunks. You save; the server
+  sees the save through its file watcher.
+
+How the plugin finds the server: `wb serve` writes `.wb/server.json` next to the model while it
+listens (`{url, pid, token, file, started}`, user-only permissions) and removes it when it stops.
+The plugin reads that file next to the buffer's file, checks the pid is alive and that
+`GET /api/model` answers for the same file. A missing, stale or silent server means the CLI,
+and the plugin falls back to the CLI as soon as the server stops answering.
+`transport = "server"` uses only the server, `"cli"` never looks. Needs `curl`.
+
+Under the hood (`lua/wb/transport_server.lua`, all async through `vim.system` + `curl`):
+
+| request | server call |
+|---|---|
+| inspect, unmodified buffer | `GET /api/model` (falls back to describe if the file differs from the buffer) |
+| inspect, modified buffer | `POST /api/describe {code}`: describes the text, never touches the file |
+| `:Wb set/add/remove/rename` | `POST /api/edit {op, ..., dry_run: true, code: <buffer>}` |
+| live sync | `curl -N <url>/api/events` (Server-Sent Events), `model` messages |
+| `:Wb sync` | `GET /api/model` |
+
+The token goes in a header file in Neovim's private temp dir, not on curl's command line. The
+event stream is stopped when the buffer is wiped and on `VimLeavePre`.
 
 ## Configuration
 
@@ -106,7 +144,7 @@ require("wb").setup({
   notify_loading = true,
   arrow = "→",
   float = { border = "rounded" },
-  transport = nil,       -- see "Server" below
+  transport = "auto",    -- "auto" (wb serve if running, else CLI) | "server" | "cli" | a table
 })
 ```
 
@@ -117,37 +155,30 @@ Highlights (all `default` links, override freely): `WbShape` (Comment), `WbShape
 Statusline: `require("wb").status()` gives `wb: loading…`, `wb: error` or
 `wb: [10] 16,330 params`.
 
-## Layout, and the server seam
+## Layout
 
 | file | job |
 |---|---|
-| `lua/wb/init.lua` | setup, autocmds, `:Wb`, per-buffer state, `edit()`, `receive_model()` |
-| `lua/wb/transport.lua` | **the only code that knows how to reach the engine** |
+| `lua/wb/init.lua` | setup, autocmds, `:Wb`, per-buffer state, `edit()`, `receive_model()`, live-sync policy (`on_remote_model()`, `sync()`) |
+| `lua/wb/transport.lua` | **the only code that knows how to reach the engine**: picks the server or the CLI |
+| `lua/wb/transport_server.lua` | `wb serve` discovery, HTTP via curl, the SSE event stream |
 | `lua/wb/render.lua` | virtual text, layer hints, diagnostics |
 | `lua/wb/apply.lua` | new code → minimal hunks, one undo step, flash |
 | `lua/wb/layer.lua` | `:Wb layer` float |
 | `lua/wb/complete.lua` | completion |
 
-Today the transport spawns `wb <cmd> --stdin -f <file> --json` per request, which pays torch's
-import every time. The workbench server (step 4) keeps one process alive. To switch, a server
-transport only has to implement the same function:
+A custom transport implements the same function as the built-in ones:
 
 ```lua
--- req = { cmd = "inspect"|"set"|"add"|"remove"|"rename", args = {...}, code = "<buffer>", file = "/abs/model.py", json = true }
+-- req = { cmd = "inspect"|"set"|"add"|"remove"|"rename", args = {...}, code = "<buffer>",
+--         file = "/abs/model.py", json = true, buf = <bufnr>, modified = <bool> }
 -- cb({ ok = true, data = <same JSON as the CLI> }) or cb({ ok = false, error = "..." }), on the main loop
 require("wb.transport").use({ run = function(req, cb) ... end })
 ```
 
-Edits made elsewhere (the 3D stage, the layer list) arrive from the server as
-`{"type":"model", code, version}`. Hand them to
-
-```lua
-require("wb").receive_model({ file = path, code = msg.code, version = msg.version })
-```
-
-which finds the open buffer for `file` and applies the code through the same minimal-hunk,
-one-undo-step path as `:Wb set` (and flashes the lines). It returns nil when the file isn't open.
-The WebSocket client itself is not written yet.
+Code pushed from elsewhere goes through `require("wb").on_remote_model({ file, code, version,
+source })`, which applies it with `receive_model()` (the same minimal-hunk, one-undo-step path as
+`:Wb set`) when the buffer has no unsaved changes.
 
 ## Tests
 
@@ -157,3 +188,7 @@ Headless, against the real engine:
 editors/nvim/tests/run.sh                      # uses <repo>/.venv/bin/wb, else wb on PATH
 WB_CMD=/path/to/wb editors/nvim/tests/run.sh
 ```
+
+The server tests start a real `wb serve` on a temporary copy of `tests/fixtures/model.py`, so the
+engine needs the server extras (`uv pip install --python .venv/bin/python -e ".[server]"`) and
+`curl`. They print the inspect timings (CLI vs server).

@@ -4,7 +4,8 @@ Your `model.py`, made visible. The `.py` file is the source of truth: the workbe
 (layers, shapes, line numbers) and makes small, exact edits to it. Any front end (3D stage,
 layer list, Neovim, notebook) sits on top of this engine.
 
-The local server exposes the engine over JSON and a WebSocket. A built-in debug page exercises the API.
+The local server exposes the engine over JSON, a WebSocket and Server-Sent Events. A built-in
+debug page exercises the API, and the Neovim plugin (`editors/nvim`) uses it when it is running.
 
 ## Try it
 
@@ -137,14 +138,16 @@ The default address is `http://127.0.0.1:8765/`. Use `--static DIR` to serve a f
 directory, or put a `frontend/` directory beside `src/` in a source checkout. Otherwise the
 server serves the built-in debug page.
 
-Every POST and the WebSocket require the startup token in the `X-WB-Token` header or the
-`token` query parameter. The debug page uses it automatically. For integrations on a trusted
+Every POST, the WebSocket and the event stream require the startup token in the `X-WB-Token`
+header or the `token` query parameter. The debug page uses it automatically. For integrations on a trusted
 local machine you can disable the check with `--no-token`. The server executes the model file.
 
 | Method and path | Request and response |
 |---|---|
 | `GET /api/model` | Model description plus full `code`, absolute `file`, and `version` |
-| `POST /api/edit` | `{op, base_version, dry_run?, ...args}` → edit result with `version` and `written` |
+| `POST /api/edit` | `{op, base_version, dry_run?, ...args}` → edit result with `version` and `written`. With `code` and `dry_run: true` it edits that text (an unsaved editor buffer) instead of the file; `base_version` is then optional |
+| `POST /api/describe` | `{code, text?}` → the model description of that code (as `wb inspect --json`; `text` adds the human table). Never touches the file |
+| `GET /api/events` | The `WS /api/live` messages as Server-Sent Events (`event: <type>`, `data: <json>`), with a `: ping` comment every 15 s |
 | `POST /api/code` | `{code, base_version}` → `{version, written}` |
 | `GET /api/history` | Chronological array of `{id, time, source, summary, before, after}` |
 | `POST /api/undo`, `/api/redo`, `/api/revert/{id}` | Optional `{base_version}` → `{version, entry}` |
@@ -170,7 +173,14 @@ entry.
 with `version`, the model description, `code`, `changed_lines` and `source`. Other messages
 carry `history` entries, `metrics` batches (`run`, `rows`), and `run` status changes
 (`run`, `status`). A client can send an HTTP edit body with `"type":"edit"` and receives an
-`edit_result` or an `error` with `status`.
+`edit_result` or an `error` with `status`. `GET /api/events` carries the same messages one way,
+for clients without a WebSocket (`curl -N`).
+
+While it listens, `wb serve` writes `.wb/server.json` next to the model:
+`{url, pid, token, file, started}`, readable only by the user where the OS allows, removed on a
+clean shutdown. A client finds the server for a file by reading it, checking that the pid is
+alive and that `GET /api/model` answers with the same `file`; otherwise it is stale. In Python:
+`wb.discovery.find("model.py")`.
 
 ## Tests
 

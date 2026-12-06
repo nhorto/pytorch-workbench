@@ -249,6 +249,11 @@ function M.receive_model(msg)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return nil
   end
+  if msg.on_disk then
+    -- The undo step records "modified" as the state before it, so u gives a modified buffer
+    -- (its text differs from the file) rather than an unmodified one.
+    vim.bo[buf].modified = true
+  end
   M.apply(buf, msg.code)
   if msg.on_disk then
     M.adopt_disk(buf)
@@ -278,10 +283,49 @@ function M.find_buf(file)
   end
 end
 
---- The buffer now holds what is on disk: clear 'modified' and let Neovim record the file's
---- current timestamp without reloading or asking (W11 / "file changed since reading it").
+--- The bytes Neovim would write for the buffer, or nil if that is hard to predict.
+local function write_bytes(buf)
+  local bo = vim.bo[buf]
+  if bo.binary or not (bo.fileencoding == "" or bo.fileencoding:lower() == "utf-8") then
+    return nil
+  end
+  local nl = ({ dos = "\r\n", mac = "\r" })[bo.fileformat] or "\n"
+  local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), nl)
+  if bo.eol or bo.fixeol then
+    text = text .. nl
+  end
+  return (bo.bomb and "\239\187\191" or "") .. text
+end
+
+local function file_bytes(path)
+  local uv = vim.uv or vim.loop
+  local fd = uv.fs_open(path, "r", 0)
+  if not fd then
+    return nil
+  end
+  local stat = uv.fs_fstat(fd)
+  local data = stat and uv.fs_read(fd, stat.size, 0)
+  uv.fs_close(fd)
+  return data
+end
+
+--- The buffer now holds what is on disk: clear 'modified' and make Neovim treat the file as
+--- freshly read, so neither :checktime (W11) nor a later :w ("changed since reading it") asks.
+--- Neovim only refreshes its read timestamp on a read or a write, so when the file's bytes are
+--- exactly what Neovim would write, it writes them (noautocmd, same bytes: a no-op for the
+--- server). Otherwise it only takes the new timestamp, which at least avoids W11.
 function M.adopt_disk(buf)
   vim.bo[buf].modified = false
+  local name = vim.api.nvim_buf_get_name(buf)
+  local want = write_bytes(buf)
+  if want and name ~= "" and file_bytes(name) == want then
+    local wrote = pcall(vim.api.nvim_buf_call, buf, function()
+      vim.cmd("noautocmd silent keepalt keepjumps write!")
+    end)
+    if wrote then
+      return
+    end
+  end
   local id = vim.api.nvim_create_autocmd("FileChangedShell", {
     buffer = buf,
     callback = function()
