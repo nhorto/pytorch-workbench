@@ -418,6 +418,15 @@ def insert_layer(code: str, after: str, type_name: str, args: dict[str, str] | N
     out = t0.modules.get(after, {}).get("out")
     call_code = build_call(type_name, _nn_prefix(p, type_name), out if is_dims(out) else None,
                            dict(args or {}))
+    code1, notes, _ = _insert_raw(p, o, after, call_code, name or _pick_name(p, type_name, after)
+                                  if anchor.container is None else None)
+    return _finish(code, code1, notes, set(), o)
+
+
+def _insert_raw(p: Parsed, o: Options, after: str, call_code: str, name: str | None,
+                verb: str = "added") -> tuple[str, list[Note], str]:
+    """Put `call_code` in as a new layer after `after` (no ripple). Returns code, notes, path."""
+    anchor = p.layer(after)
     new_call = cst.parse_expression(call_code)
     repl: dict[int, object] = {}
     notes: list[Note] = []
@@ -428,7 +437,6 @@ def insert_layer(code: str, after: str, type_name: str, args: dict[str, str] | N
         repl[key] = fn
         new_path = f"{anchor.attr}.{int(after.rsplit('.', 1)[1]) + 1}"
     else:
-        name = name or _pick_name(p, type_name, after)
         if not name.isidentifier() or keyword.iskeyword(name):
             raise WorkbenchError(f"{name!r} is not a valid Python name")
         if name in p.layers or name in _class_attrs(p):
@@ -453,15 +461,20 @@ def insert_layer(code: str, after: str, type_name: str, args: dict[str, str] | N
 
     code1 = _apply(p, repl)
     p1 = Parsed(code1, o.class_name)
-    notes.insert(0, Note("edit", f"added {new_path} = {call_code} after {after}",
+    notes.insert(0, Note("edit", f"{verb} {new_path} = {call_code} after {after}",
                          p1.line(p1.layer(new_path).call)))
-    return _finish(code, code1, notes, set(), o)
+    return code1, notes, new_path
 
 
 def remove_layer(code: str, path: str, **opts) -> EditResult:
     """Delete a layer from __init__ and take its call out of forward()."""
     o = _opts(opts)
-    p = Parsed(code, o.class_name)
+    code1, notes = _remove_raw(Parsed(code, o.class_name), path)
+    return _finish(code, code1, notes, set(), o)
+
+
+def _remove_raw(p: Parsed, path: str) -> tuple[str, list[Note]]:
+    """Take a layer out of __init__ and forward() (no ripple)."""
     ref = p.layer(path)
     repl: dict[int, object] = {}
     notes = [Note("edit", f"removed {path} = {p.text(ref.call)}", p.line(ref.call))]
@@ -496,7 +509,45 @@ def remove_layer(code: str, path: str, **opts) -> EditResult:
             if id(a) in handled:
                 continue
             notes.append(Note("warning", f"self.{path} is still used here", p.line(a)))
-    return _finish(code, _apply(p, repl), notes, set(), o)
+    return _apply(p, repl), notes
+
+
+def move_layer(code: str, path: str, after: str, **opts) -> EditResult:
+    """Move a layer so it runs right after `after`, keeping its name and arguments.
+
+    Inside one nn.Sequential/ModuleList this reorders the items (layout and commas stay put).
+    For self.<name> layers it takes the layer out (as remove_layer does) and puts the same
+    constructor back after `after` (as insert_layer does); then the ripple runs once.
+    """
+    o = _opts(opts)
+    p = Parsed(code, o.class_name)
+    ref, anchor = p.layer(path), p.layer(after)
+    if path == after:
+        raise WorkbenchError("a layer can't be moved after itself")
+    if ref.container is not None or anchor.container is not None:
+        if ref.container is None or anchor.container is None or ref.attr != anchor.attr:
+            raise WorkbenchError("layers inside an nn.Sequential can only move within it; "
+                                 "remove and add the layer instead")
+        i, j = int(path.rsplit(".", 1)[1]), int(after.rsplit(".", 1)[1])
+        new_index = (j if j < i else j - 1) + 1  # anchor's index once the moved item is out, plus one
+
+        def reorder(items, _idx):
+            values = [it.value for it in items]
+            values.insert(new_index, values.pop(i))
+            return [it.with_changes(value=v) for it, v in zip(items, values)]
+
+        key, fn = _container_edit(ref, reorder)
+        notes = [Note("edit", f"moved {path} → {ref.attr}.{new_index} (after {after})", p.line(ref.call)),
+                 Note("warning", f"layers in {ref.attr} are named by position, so checkpoints saved "
+                                 "before this name them by the old index")]
+        return _finish(code, _apply(p, {key: fn}), notes, set(), o)
+
+    call_code = p.text(ref.call)
+    code1, notes1 = _remove_raw(p, path)
+    p1 = Parsed(code1, o.class_name)
+    code2, notes2, _ = _insert_raw(p1, o, after, call_code, path, verb="moved")
+    notes = notes2[:1] + [n for n in notes1[1:] + notes2[1:] if n.kind == "warning"]
+    return _finish(code, code2, notes, set(), o)
 
 
 def rename_layer(code: str, path: str, new_name: str, **opts) -> EditResult:

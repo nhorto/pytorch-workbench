@@ -5,6 +5,7 @@
     wb add BatchNorm2d --after conv1
     wb remove dropout
     wb rename fc1 head
+    wb move dropout --after fc1
 Add --dry-run to see the diff without writing, --json for front ends.
 """
 from __future__ import annotations
@@ -138,6 +139,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="constructor argument; repeatable")
     r = sub.add_parser("remove", parents=[common, edit], help="remove a layer")
     r.add_argument("layer")
+    mv = sub.add_parser("move", parents=[common, edit], help="move a layer to run after another one")
+    mv.add_argument("layer")
+    mv.add_argument("--after", required=True, help="the layer it should come right after")
     n = sub.add_parser("rename", parents=[common, edit], help="rename a layer attribute")
     n.add_argument("layer")
     n.add_argument("new_name")
@@ -167,7 +171,7 @@ def main(argv=None) -> int:
                 raise WorkbenchError(f"{args.file} not found (use -f to point at your model file)")
             code, bom = _read(args.file)
         from .describe import describe
-        from .edits import insert_layer, remove_layer, rename_layer, set_arg
+        from .edits import insert_layer, move_layer, remove_layer, rename_layer, set_arg
 
         opts = {"class_name": args.class_name, "input_shape": _parse_input(args.input),
                 "filename": args.file}
@@ -196,6 +200,8 @@ def main(argv=None) -> int:
             result = insert_layer(code, args.after, args.type, kv, args.name, **opts)
         elif args.cmd == "remove":
             result = remove_layer(code, args.layer, **opts)
+        elif args.cmd == "move":
+            result = move_layer(code, args.layer, args.after, **opts)
         else:
             result = rename_layer(code, args.layer, args.new_name, **opts)
 

@@ -266,3 +266,53 @@ def test_tabs_and_odd_spacing_survive():
     r = set_arg(odd, "conv2", "out_channels", "64")
     assert "nn.Conv2d( 16,64 ,kernel_size = 3 )  # keep me" in r.new_code
     assert r.new_code.count("\t") == odd.count("\t")
+
+
+# --------------------------------------------------------------------------- move
+
+
+from wb import move_layer  # noqa: E402
+
+
+def test_move_named_layer_moves_init_and_forward_lines():
+    r = move_layer(MODEL, "dropout", "fc1")
+    lines = r.new_code.splitlines()
+    init = [l.strip() for l in lines if l.strip().startswith("self.") and "=" in l]
+    assert init == ["self.conv1 = nn.Conv2d(1, 16, kernel_size=3, padding=1)",
+                    "self.conv2 = nn.Conv2d(16, 32, kernel_size=3)",
+                    "self.fc1 = nn.Linear(32 * 6 * 6, 10)",
+                    "self.dropout = nn.Dropout(0.25)"]
+    fwd = [l.split("#")[0].strip() for l in lines if l.strip().startswith("x = self.")]
+    assert fwd == ["x = self.fc1(x)", "x = self.dropout(x)"]
+    assert kinds(r, "edit") == ["moved dropout = nn.Dropout(0.25) after fc1"]
+    assert move_layer(r.new_code, "dropout", "conv2").new_code != MODEL  # dropout was its own line
+    assert describe(r.new_code)["error"] is None
+
+
+def test_move_batchnorm_ripples_its_width():
+    with_bn = insert_layer(MODEL, "conv1", "BatchNorm2d").new_code
+    r = move_layer(with_bn, "bn1", "conv2")
+    assert "self.bn1 = nn.BatchNorm2d(32)" in r.new_code
+    assert "x = F.relu(self.bn1(self.conv2(x)))" in r.new_code
+    assert "x = F.relu(self.conv1(x))" in r.new_code
+    assert kinds(r, "ripple") == ["bn1.num_features: 16 → 32  (its input is now [32, 12, 12])"]
+    back = move_layer(r.new_code, "bn1", "conv1")
+    assert back.new_code == with_bn
+
+
+def test_move_inside_sequential_reorders_values_only():
+    r = move_layer(SEQ, "features.2", "features.3")
+    assert r.new_code == swap(SEQ, ("            nn.MaxPool2d(2),\n            nn.Conv2d(8, 16, 3, padding=1),\n",
+                                    "            nn.Conv2d(8, 16, 3, padding=1),\n            nn.MaxPool2d(2),\n"))
+    assert move_layer(r.new_code, "features.3", "features.1").new_code == SEQ
+    first = move_layer(SEQ, "features.0", "features.5")
+    # the first conv now runs last and receives 16 channels: the ripple rewrites its in_channels
+    assert first.new_code.index("nn.ReLU(),") < first.new_code.index("nn.Conv2d(16, 8, 3, padding=1)")
+    assert any(n.startswith("features.5.in_channels: 1 → 16") for n in kinds(first, "ripple"))
+
+
+def test_move_errors():
+    with pytest.raises(WorkbenchError, match="after itself"):
+        move_layer(MODEL, "fc1", "fc1")
+    with pytest.raises(WorkbenchError, match="within it"):
+        move_layer(SEQ, "features.0", "classifier.0")

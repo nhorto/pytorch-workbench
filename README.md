@@ -18,6 +18,7 @@ wb set conv2.out_channels 64 -f tests/fixtures/model.py --dry-run
 wb add BatchNorm2d --after conv1 --dry-run
 wb remove dropout --dry-run
 wb rename fc1 head --dry-run
+wb move dropout --after fc1 --dry-run
 ```
 
 `-f` defaults to `./model.py`. Add `--json` for machine-readable output.

@@ -11,7 +11,7 @@ _EXPORTS = {
     "describe": ".describe",
     "build_graph": ".graph",
     "EditResult": ".edits", "Note": ".edits", "insert_layer": ".edits", "remove_layer": ".edits",
-    "rename_layer": ".edits", "set_arg": ".edits",
+    "rename_layer": ".edits", "set_arg": ".edits", "move_layer": ".edits",
     "Parsed": ".source", "WorkbenchError": ".errors",
     "trace": ".trace",
     "get_dataset": ".data", "sample": ".data",
