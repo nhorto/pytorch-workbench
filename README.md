@@ -35,6 +35,22 @@ wb rename fc1 head --dry-run
 If something can't be fixed automatically (e.g. the size is a variable), the file is still
 edited and you get a warning saying where the model will fail.
 
+## Probe: what each layer sees
+
+```
+wb probe -f tests/fixtures/model.py                  # random weights (seed 0), synthetic digit 7
+wb probe --weights run.safetensors --digit 3
+wb probe --image photo.png --html probe.html          # self-contained page of feature maps
+wb probe --json                                       # everything, for front ends
+```
+
+A real CPU forward pass on one input, recording every layer's input/output and every
+`forward()` line's value. Big tensors are capped (16 evenly spaced channels, maps ≤ 64 px,
+vectors ≤ 4096 values, all adjustable) and each kept map is stored as uint8 with its own
+min/max, so the whole probe of the example model is ~60 KB of JSON. Every tensor also gets
+health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). Needs
+`pip install -e ".[probe]"` (numpy, pillow, safetensors).
+
 ## Layout
 
 | file | job |
@@ -43,6 +59,8 @@ edited and you get a warning saying where the model will fail.
 | `src/wb/trace.py` | run on the meta device: per-line and per-layer shapes, params, size mismatches |
 | `src/wb/edits.py` | `set_arg`, `insert_layer`, `remove_layer`, `rename_layer` + ripple + comments |
 | `src/wb/describe.py` | everything a front end needs to draw the model, as JSON |
+| `src/wb/probe.py` | real forward pass on a probe input: capped, quantized activations + kernels |
+| `src/wb/probe_html.py`, `probe_cli.py` | the static HTML check page and the `wb probe` command |
 | `src/wb/cli.py` | the `wb` command |
 
 ## Conventions the engine understands

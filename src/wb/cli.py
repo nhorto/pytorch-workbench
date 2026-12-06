@@ -15,6 +15,7 @@ import json
 import os
 import sys
 
+from . import probe_cli
 from .describe import describe
 from .edits import EditResult, insert_layer, remove_layer, rename_layer, set_arg
 from .source import WorkbenchError
@@ -137,6 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
     n = sub.add_parser("rename", parents=[common, edit], help="rename a layer attribute")
     n.add_argument("layer")
     n.add_argument("new_name")
+    probe_cli.register(sub, common)
     return ap
 
 
@@ -159,6 +161,8 @@ def main(argv=None) -> int:
             code, bom = _read(args.file)
         opts = {"class_name": args.class_name, "input_shape": _parse_input(args.input),
                 "filename": args.file}
+        if getattr(args, "handler", None):  # subcommands that live in their own module
+            return args.handler(args, code, opts)
         if args.cmd == "inspect":
             d = describe(code, **opts)
             if args.json:

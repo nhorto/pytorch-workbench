@@ -13,6 +13,7 @@ dependencies = ["torch>=2.1", "libcst>=1.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+probe = ["numpy>=1.24", "pillow>=10", "safetensors>=0.4"]
 
 [project.scripts]
 wb = "wb.cli:main"

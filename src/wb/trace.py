@@ -11,6 +11,7 @@ resize is reported as a "fix"; the edit layer turns fixes into code (the ripple)
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import sys
@@ -113,18 +114,24 @@ class _Instrument(cst.CSTTransformer):
                                [cst.Arg(cst.Integer(str(line))), cst.Arg(last.value)])
             body[-1] = last.with_changes(value=wrapped)
             return updated.with_changes(body=body)
-        names: list[str] = []
-        for small in body:
-            if isinstance(small, cst.Assign):
-                for t in small.targets:
-                    names += _target_names(t.target)
-            elif isinstance(small, (cst.AugAssign, cst.AnnAssign)):
-                names += _target_names(small.target)
+        names = assigned_names(updated)
         if not names:
             return updated
         args = [cst.Arg(cst.Integer(str(line)))] + [cst.Arg(cst.Name(n)) for n in names]
         body.append(cst.Expr(cst.Call(cst.Name("__wb_rec__"), args)))
         return updated.with_changes(body=body)
+
+
+def assigned_names(stmt: cst.SimpleStatementLine) -> list[str]:
+    """Names assigned on one line, in the order `__wb_rec__(line, ...)` receives their values."""
+    names: list[str] = []
+    for small in stmt.body:
+        if isinstance(small, cst.Assign):
+            for t in small.targets:
+                names += _target_names(t.target)
+        elif isinstance(small, (cst.AugAssign, cst.AnnAssign)):
+            names += _target_names(small.target)
+    return names
 
 
 def _target_names(t) -> list[str]:
@@ -203,12 +210,49 @@ def _adapt(mod: nn.Module, x) -> tuple[str, int, int] | None:
 # --------------------------------------------------------------------------- run
 
 
-def trace(parsed: Parsed, input_shape=None, filename: str = "model.py",
-          tolerant: bool = True) -> TraceResult:
+def resolve_input_shape(parsed: Parsed, input_shape=None) -> tuple[int, ...]:
+    """The input shape without batch: the argument, else the forward() comment / INPUT_SHAPE."""
     shape = tuple(input_shape or parsed.input_shape() or ())
     if not shape:
         raise WorkbenchError("unknown input shape: add a comment like `def forward(self, x):  # x: [1, 28, 28]` "
                              "or pass --input 1,28,28")
+    return shape
+
+
+def error_info(exc: BaseException, filename: str) -> dict:
+    """{"line", "message"} for an exception, with the deepest line inside the user's file."""
+    filename = os.path.abspath(filename)
+    line = None
+    for fr in traceback.extract_tb(exc.__traceback__):
+        if os.path.abspath(fr.filename) == filename:
+            line = fr.lineno
+    msg = f"{type(exc).__name__}: {str(exc).strip().splitlines()[0] if str(exc).strip() else ''}"
+    return {"line": line, "message": msg}
+
+
+def build_model(parsed: Parsed, filename: str, rec, ret, device: str | None = None) -> nn.Module:
+    """Run the user's file with forward() instrumented and instantiate the model class.
+
+    `rec(line, *values)` is called after each assignment in forward() and `ret(line, value)`
+    wraps each returned value. The file runs with `__name__` set to "__wb_model__" and its
+    folder on sys.path (so sibling imports work). Exceptions from the user's code propagate.
+    """
+    filename = os.path.abspath(filename)
+    instrumented = parsed.module.visit(_Instrument(parsed)).code
+    ns = {"__name__": "__wb_model__", "__file__": filename, "__wb_rec__": rec, "__wb_ret__": ret}
+    folder = os.path.dirname(filename)
+    sys.path.insert(0, folder)
+    try:
+        exec(compile(instrumented, filename, "exec"), ns)
+        with torch.device(device) if device else contextlib.nullcontext():
+            return ns[parsed.class_name]()
+    finally:
+        sys.path.remove(folder)
+
+
+def trace(parsed: Parsed, input_shape=None, filename: str = "model.py",
+          tolerant: bool = True) -> TraceResult:
+    shape = resolve_input_shape(parsed, input_shape)
     res = TraceResult(input_shape=list(shape))
     filename = os.path.abspath(filename)
 
@@ -221,28 +265,14 @@ def trace(parsed: Parsed, input_shape=None, filename: str = "model.py",
         rec(line, val)
         return val
 
-    instrumented = parsed.module.visit(_Instrument(parsed)).code
-    ns = {"__name__": "__wb_model__", "__file__": filename, "__wb_rec__": rec, "__wb_ret__": ret}
-
     def fail(exc: BaseException):
-        line = None
-        for fr in traceback.extract_tb(exc.__traceback__):
-            if os.path.abspath(fr.filename) == filename:
-                line = fr.lineno
-        msg = f"{type(exc).__name__}: {str(exc).strip().splitlines()[0] if str(exc).strip() else ''}"
-        res.error = {"line": line, "message": msg}
+        res.error = error_info(exc, filename)
         return res
 
-    folder = os.path.dirname(filename)
-    sys.path.insert(0, folder)
     try:
-        exec(compile(instrumented, filename, "exec"), ns)
-        with torch.device("meta"):
-            model = ns[parsed.class_name]()
+        model = build_model(parsed, filename, rec, ret, device="meta")
     except Exception as exc:  # the user's code failed to build
         return fail(exc)
-    finally:
-        sys.path.remove(folder)
 
     model.eval()
 
