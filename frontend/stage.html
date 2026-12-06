@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stage harness</title>
+  <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root { color-scheme: dark; --bg: #0b0a09; --line: #2a2724; --fg: #d8d2c6; --fg-2: #a59d90; --fg-3: #6f695f; --yellow: #ffd35a; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.4 "IBM Plex Sans", system-ui, sans-serif; }
+    body { display: grid; grid-template-rows: auto 1fr; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+    header b { font-weight: 600; }
+    label { color: var(--fg-2); display: inline-flex; align-items: center; gap: 6px; }
+    select, input[type=range] { font: inherit; color: var(--fg); background: #151412; border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; }
+    input[type=range] { padding: 0; width: 180px; accent-color: var(--yellow); }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; color: var(--fg-2); }
+    #stage { position: relative; min-height: 0; background: #000; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <b>wb stage</b>
+    <label>model <select id="fixture"></select></label>
+    <label><input type="checkbox" id="withProbe" checked> probe</label>
+    <label id="scrubBox" hidden>training step <input type="range" id="scrub" min="0" max="0" step="1" value="0"> <span id="stepLbl" class="mono"></span></label>
+    <span class="mono">selected: <span id="sel">none</span></span>
+  </header>
+  <div id="stage"></div>
+  <script type="module" src="/src/stage-dev.ts"></script>
+</body>
+</html>
