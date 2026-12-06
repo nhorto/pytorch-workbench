@@ -56,6 +56,46 @@ edited and you get a warning saying where the model will fail.
 - Running `inspect` or an edit executes the model file (like `python model.py` would, but with
   `__name__` not set to `"__main__"`). Only use it on code you trust.
 
+## Training and run history
+
+```
+wb train                                   # ./model.py on MNIST, 1 epoch, SGD lr 0.01 momentum 0.9
+wb train --max-steps 300 --lr 0.05 --optimizer adam --name brisk-heron
+wb train --dataset fake                    # offline: seeded random data shaped from the model
+wb train --resume calm-otter@400 --max-steps 900
+wb runs                                    # table, with what changed in the code vs the previous run
+wb show calm-otter
+wb compare calm-otter brisk-heron          # config diff, layer-level code diff, metrics side by side
+wb restore calm-otter@400                  # code + weights back; the current file goes to .wb/backups/
+wb stop calm-otter                         # a running run saves a checkpoint and ends as "stopped"
+wb delete slow-newt --yes
+```
+
+Every run is a folder in `runs/` next to the model file: `run.json` (status, config, times, code
+hash, final and best metrics, checkpoints, parent), a byte-exact `model.py` snapshot,
+`metrics.jsonl` (one flushed JSON object per line), `stdout.log` and `checkpoints/`
+(`step-000500.safetensors` weights plus `step-000500.state.pt` optimizer and RNG state).
+`runs/index.sqlite` only speeds up listing and is rebuilt from the folders when needed.
+
+A run is marked `diverged` (and stopped) when the loss is NaN/inf or its smoothed value grows
+past 10x its lowest. Ctrl-C or a `STOP` file in the run folder ends it as `stopped`, with a
+checkpoint. Resuming loads weights, optimizer state and RNG and keeps the data order, so a
+resumed run continues exactly where the parent left off.
+
+Your own training loop gets the same history:
+
+```python
+import wb
+run = wb.init(config={"lr": 0.01})        # snapshots ./model.py, creates runs/<name>/
+wb.log({"train/loss": loss}, step=step)
+run.checkpoint(model, step)
+wb.finish()
+```
+
+In Python: `wb.train(path, {"dataset": "fake", "max_steps": 50}, callbacks={"on_checkpoint": fn})`,
+`wb.RunStore("runs").list()`, `wb.get_dataset("mnist", "val")`, `wb.sample("mnist", 7)`.
+MNIST is downloaded once to `~/.cache/wb/datasets` (or `$WB_CACHE`).
+
 ## Tests
 
 ```

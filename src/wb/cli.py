@@ -137,6 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
     n = sub.add_parser("rename", parents=[common, edit], help="rename a layer attribute")
     n.add_argument("layer")
     n.add_argument("new_name")
+    from .runs_cli import register as register_runs
+    register_runs(sub, common)
     return ap
 
 
@@ -147,6 +149,8 @@ def main(argv=None) -> int:
         except (AttributeError, ValueError):
             pass
     args = build_parser().parse_args(argv)
+    if hasattr(args, "func"):  # commands registered by other modules (runs_cli, ...)
+        return args.func(args)
     color = sys.stdout.isatty() and not args.json and not os.environ.get("NO_COLOR")
     try:
         if args.stdin:
