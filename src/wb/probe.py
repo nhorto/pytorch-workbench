@@ -22,6 +22,7 @@ Like trace.py, this executes the model file: only use it on code you trust.
 from __future__ import annotations
 
 import base64
+import math
 import os
 import time
 from collections import Counter
@@ -34,7 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .source import Parsed, WorkbenchError
-from .trace import assigned_names, build_model, error_info, resolve_input_dtype, resolve_input_shape
+from .trace import assigned_names, build_model, call_args, error_info, resolve_inputs
 
 FORMAT = "wb.probe/1"
 MNIST_MEAN, MNIST_STD = 0.1307, 0.3081
@@ -343,7 +344,8 @@ def make_input(shape, *, digit: int | None = None, image: str | os.PathLike | No
     Precedence: `sample` (a model-ready tensor, e.g. a real dataset sample; used as is),
     then `image` (.png/.jpg/... resized to fit, or a model-ready .npy), then a synthetic
     `digit` (default 7) for image-shaped inputs, else Gaussian noise from `seed`.
-    An integer `dtype` (token ids) gets seeded random integers in [0, high) instead.
+    An integer `dtype` (token ids) gets seeded random integers in [0, high) instead, and a
+    bool `dtype` a padding-style mask (True over the first 3/4 of the last dim).
     """
     shape = tuple(int(d) for d in shape)
     info: dict = {"notes": []}
@@ -363,6 +365,16 @@ def make_input(shape, *, digit: int | None = None, image: str | os.PathLike | No
         info.update(source="sample", normalize="as given")
         if sample_note:
             info["notes"].append(sample_note)
+        return x[None], info
+
+    if image is None and dtype == torch.bool:
+        # a padding-style mask: True over the first 3/4 of the last dim, False after. Neither
+        # True-means-keep nor True-means-pad masks out a whole row, so softmax stays finite.
+        n = shape[-1] if shape else 1
+        keep = max(1, math.ceil(n * 3 / 4)) if n > 1 else n
+        x = (torch.arange(n) < keep).expand(shape if shape else (1,)).reshape(shape).clone()
+        info.update(source="mask", normalize="none")
+        info["notes"].append(f"bool mask: True for the first {keep} of {n} positions, False after")
         return x[None], info
 
     if image is None and not (dtype.is_floating_point or dtype.is_complex):
@@ -474,6 +486,9 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
     weights: None (random init, seeded), a .safetensors/.pt path, or a state_dict.
     Input: `sample` (model-ready tensor, e.g. a dataset sample), else `image` (path),
     else synthetic `digit` (default 7; noise for non-image inputs). See make_input.
+    With several forward() inputs these go to the first float one (`sample` may also be a dict
+    of tensors by input name); the others get noise, token ids or a bool mask, and the report
+    lists every one under "inputs" ("input" stays the main one's).
     """
     clock = time.perf_counter
     t_start = clock()
@@ -484,7 +499,8 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
         return clock()
 
     p = Parsed(code, class_name)
-    shape = resolve_input_shape(p, input_shape)
+    inputs = resolve_inputs(p, input_shape)
+    shape = inputs[0].shape if inputs else ()
     names, codes = {}, {}
     for st in p.forward_lines():
         line = p.line(st)
@@ -495,7 +511,7 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
     res: dict = {
         "format": FORMAT, "class": p.class_name, "file": filename, "input_shape": list(shape),
         "output_shape": None, "seed": seed, "caps": caps, "weights": None, "input": None,
-        "steps": [], "tensors": {}, "params": [], "output": None, "prediction": None,
+        "inputs": [], "steps": [], "tensors": {}, "params": [], "output": None, "prediction": None,
         "capped": [], "error": None, "timings_ms": timings,
     }
 
@@ -565,12 +581,28 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
     t = lap("weights", t)
 
     pdtype = next((q.dtype for q in model.parameters() if q.is_floating_point()), torch.float32)
-    idtype = resolve_input_dtype(p)
-    if not idtype.is_floating_point:  # token ids: keep them below the smallest vocabulary
-        pdtype = idtype
     vocab = [m.num_embeddings for m in model.modules() if isinstance(m, (nn.Embedding, nn.EmbeddingBag))]
-    x, info = make_input(shape, digit=digit, image=image, sample=sample, sample_note=sample_note,
-                         seed=seed, normalize=normalize, dtype=pdtype, high=min(vocab or [2]))
+    # The digit, image or sample goes to the first float input (the first input if none is float);
+    # a dict `sample` gives inputs by name. The other inputs get noise, token ids or a mask.
+    main = next((i for i in inputs if i.dtype.is_floating_point), inputs[0] if inputs else None)
+    made: dict[str, tuple[torch.Tensor, dict]] = {}
+    for k, inp in enumerate(inputs):
+        # float inputs follow the weights' dtype; token ids stay below the smallest vocabulary
+        dtype = pdtype if inp.dtype.is_floating_point else inp.dtype
+        mine = inp is main
+        if isinstance(sample, Mapping):
+            s = sample.get(inp.name)
+        else:
+            s = sample if mine else None
+        made[inp.name] = make_input(inp.shape, digit=digit if mine else None, image=image if mine else None,
+                                    sample=s, sample_note=sample_note if s is not None else None,
+                                    seed=seed + k, normalize=normalize, dtype=dtype, high=min(vocab or [2]))
+    if isinstance(sample, Mapping):
+        unknown = set(sample) - set(made)
+        if unknown:
+            raise WorkbenchError(f"sample has no forward() input called {', '.join(sorted(unknown))} "
+                                 f"(inputs: {', '.join(made)})")
+    info = made[main.name][1] if main is not None else {"notes": []}
     t = lap("input", t)
 
     # ---- hooks
@@ -596,16 +628,21 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
             handles.append(mod.register_forward_pre_hook(partial(pre, path)))
             handles.append(mod.register_forward_hook(partial(post, path)))
 
-    info["tensor"] = put(x)
-    res["input"] = info
-    steps.append({"kind": "input", "values": {"x": info["tensor"]}})
+    for inp in inputs:
+        xi, ii = made[inp.name]
+        ii["tensor"] = put(xi)
+        res["inputs"].append({"name": inp.name, "shape": list(inp.shape),
+                              "dtype": str(xi.dtype).replace("torch.", ""), **ii})
+    res["input"] = info  # the main input's, for single-input clients
+    steps.append({"kind": "input", "values": {inp.name: made[inp.name][1]["tensor"] for inp in inputs}})
     encode_time[0] = 0.0  # the input's own encoding counts as input prep, not forward
     t = clock()
     out = None
+    args, kwargs = call_args(inputs, lambda i: made[i.name][0])
     try:
         with torch.no_grad(), torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
-            out = model(x)
+            out = model(*args, **kwargs)
     except Exception as exc:
         res["error"] = error_info(exc, filename)
     finally:

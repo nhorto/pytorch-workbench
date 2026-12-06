@@ -18,7 +18,8 @@ from .describe import describe
 from .edits import insert_layer, move_layer, remove_layer, rename_layer, set_arg
 from .history import History, Snapshot, VersionConflict
 from .runs import RunStore, _valid_name, clean, parse_iso, restore
-from .runs_cli import compare_data
+from .inputs import normalize
+from .runs_cli import compare_data, train_input_shape
 from .source import WorkbenchError
 from .train import TrainConfig
 
@@ -104,17 +105,25 @@ class ModelSession:
         snapshot = self.history.observe()
         return {**self.describe(snapshot), "code": snapshot.code, "version": snapshot.version}
 
-    def describe_code(self, code: str, text: bool = False):
+    def with_input(self, override) -> dict:
+        """The options with a request's `input` (wb.inputs syntax) in place of the server's --input."""
+        if override is None:
+            return self.options
+        normalize(override, "input")  # a malformed override is the client's error (422)
+        return {**self.options, "input_shape": override}
+
+    def describe_code(self, code: str, text: bool = False, input=None):
         """describe() of arbitrary code (an unsaved editor buffer). Never touches the file."""
         from .cli import _format_describe
 
         code = code.removeprefix("﻿")
+        options = self.with_input(input)
         current = self.history.observe()
-        if code == current.code:
+        if code == current.code and input is None:
             result = self.describe(current)
         else:
             try:
-                result = clean({**describe(code, **self.options), "file": str(self.path)})
+                result = clean({**describe(code, **options), "file": str(self.path)})
             except (WorkbenchError, ParserSyntaxError):
                 raise
             except Exception as exc:
@@ -131,6 +140,7 @@ class ModelSession:
         base_version = payload.pop("base_version")
         dry_run = payload.pop("dry_run")
         op = payload.pop("op")
+        options = self.with_input(payload.pop("input", None))
         if op == "set":
             payload["value"] = _expression(payload["value"])
         elif op == "add":
@@ -141,12 +151,12 @@ class ModelSession:
             if not dry_run:
                 raise WorkbenchError("an edit of posted code must be a dry run (dry_run: true)")
             current = self.history.check(base_version)
-            result = EDITS[op](code.removeprefix("﻿"), **payload, **self.options)
+            result = EDITS[op](code.removeprefix("﻿"), **payload, **options)
             return {**result.to_dict(), "version": current.version, "written": False}
         if base_version is None:
             raise WorkbenchError("base_version is required (or code, for a dry run)")
         before = self.history.check(base_version)
-        result = EDITS[op](before.code, **payload, **self.options)
+        result = EDITS[op](before.code, **payload, **options)
         if dry_run:
             self.history.check(before.version)
             return {**result.to_dict(), "version": before.version, "written": False}
@@ -222,19 +232,22 @@ class ModelSession:
             self.history.observe()
         return {**result, "version": self.history.current.version if code else None}
 
-    def probe(self, digit, weights, max_channels):
+    def probe(self, digit, weights, max_channels, input=None):
         from .probe import probe
 
+        options = self.with_input(input)
         path = None
         if weights:
             run, step = self.find_run(weights)
             path = run.dir / run.checkpoint_at(step)["weights"]
         snapshot = self.history.observe()
-        return probe(snapshot.code, digit=digit, weights=path, max_channels=max_channels,
-                     **self.options)
+        return probe(snapshot.code, digit=digit, weights=path, max_channels=max_channels, **options)
 
     def train_command(self, config):
-        settings = {key: self.options[key] for key in ("class_name", "input_shape") if self.options.get(key)}
+        settings = {key: self.options[key] for key in ("class_name",) if self.options.get(key)}
+        if self.options.get("input_shape") and "input_shape" not in config:
+            # the server's --input, which may name several inputs: the trainer takes one shape
+            settings["input_shape"] = train_input_shape(normalize(self.options["input_shape"]))
         settings.update(config)
         name = settings.pop("name", None)
         resume = settings.pop("resume", None)
@@ -509,14 +522,20 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
         code: str
         base_version: str
 
+    # `input`: the model's input(s) for this request, in place of the server's --input:
+    # "img=3,32,32 meta=10", [1, 28, 28], {"x": [16], "mask": "16:bool"} or [{name, shape, dtype}]
+    InputOverride = str | list | dict | None
+
     class DescribeBody(BaseModel):
         code: str
         text: bool = False
+        input: InputOverride = None
 
     class EditBody(BaseModel):
         base_version: str | None = None
         dry_run: bool = False
         code: str | None = None
+        input: InputOverride = None
 
     class SetBody(EditBody):
         op: Literal["set"]
@@ -557,7 +576,7 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
 
     @app.post("/api/describe", dependencies=protected)
     async def describe_code(body: DescribeBody):
-        return await work(session.describe_code, body.code, body.text)
+        return await work(session.describe_code, body.code, body.text, body.input)
 
     @app.post("/api/edit", dependencies=protected)
     async def edit(body: Edit):
@@ -609,8 +628,8 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
 
     @app.get("/api/probe")
     async def probe(digit: Annotated[int, Query(ge=0, le=9)] = 7, weights: str | None = None,
-                    max_channels: Annotated[int, Query(ge=1)] = 16):
-        return await work(session.probe, digit, weights, max_channels)
+                    max_channels: Annotated[int, Query(ge=1)] = 16, input: str | None = None):
+        return await work(session.probe, digit, weights, max_channels, input)
 
     @asynccontextmanager
     async def subscription():

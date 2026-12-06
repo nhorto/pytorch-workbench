@@ -219,6 +219,11 @@ def train(code_or_path="model.py", config=None, callbacks=None, *, name: str | N
 
     code = raw.decode("utf-8-sig")
     parsed = Parsed(code, cfg.class_name)
+    required = [a.name for a in parsed.forward_args() if a.required]
+    if len(required) > 1:
+        raise WorkbenchError(f"wb train supports models with one input, but {parsed.class_name}.forward() "
+                             f"takes {', '.join(required)}; train it with your own loop and use "
+                             "wb.init()/wb.log() to keep the run history")
     input_shape = cfg.input_shape or (list(parsed.input_shape()) if parsed.input_shape() else None)
 
     torch.set_num_threads(cfg.threads)

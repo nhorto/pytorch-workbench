@@ -16,9 +16,11 @@ import libcst.matchers as m
 from libcst.metadata import MetadataWrapper, PositionProvider
 
 from .errors import WorkbenchError  # noqa: F401  (re-exported)
+from .inputs import Arg, Entry, assign, combine, normalize
 
-INPUT_COMMENT = re.compile(r"#\s*\w+\s*:\s*\[([\d\s,]+)\]")
-INPUT_DTYPE_COMMENT = re.compile(r"#\s*\w+\s*:\s*\[[\d\s,]+\]\s*([A-Za-z]\w*)")  # x: [16] long
+# One input in a forward() signature comment: `x: [16] long`, `mask: [16] bool`, `img: [3, 32, 32]`.
+# A word after the shape is its dtype, unless it is the next entry's name (`x: [16] mask: [16]`).
+INPUT_ENTRY = re.compile(r"(\w+)\s*:\s*\[([\d\s,]+)\](?:[ \t]*([A-Za-z]\w*)\b(?!\s*:))?")
 SHAPE_COMMENT = re.compile(r"^#(\s*)\[[\d\s,]*\](.*)$", re.S)
 
 
@@ -302,50 +304,138 @@ class Parsed:
                 out[a.keyword.value] = a
         return out
 
-    def input_shape(self) -> tuple[int, ...] | None:
-        """From `def forward(self, x):  # x: [1, 28, 28]`, or a module-level INPUT_SHAPE."""
-        if self.forward is not None:
-            comment = self.forward.body.header.comment
-            if comment is not None:
-                hit = INPUT_COMMENT.search(comment.value)
-                if hit:
-                    return tuple(int(v) for v in hit.group(1).replace(" ", "").split(",") if v)
+    # -- inputs
+
+    def forward_args(self) -> list[Arg]:
+        """forward()'s arguments after `self`, in order. *args/**kwargs are left out, except
+        that a forward(self, *xs) with no named argument takes one positional input."""
+        if self.forward is None:
+            return [Arg("x", True, "positional")]
+        ps = self.forward.params
+        out: list[Arg] = []
+        n_posonly = len(ps.posonly_params)
+        for i, prm in enumerate(list(ps.posonly_params) + list(ps.params)):
+            if i == 0:
+                continue  # self
+            out.append(Arg(prm.name.value, prm.default is None, "posonly" if i < n_posonly else "positional"))
+        for prm in ps.kwonly_params:
+            out.append(Arg(prm.name.value, prm.default is None, "keyword"))
+        if not out and isinstance(ps.star_arg, cst.Param):
+            out.append(Arg(ps.star_arg.name.value, True, "positional"))
+        return out
+
+    def _forward_comments(self) -> list[str]:
+        """Comments on the `def forward(...):` line(s), in source order."""
+        f = self.forward
+        if f is None:
+            return []
+        out = [c.value for c in m.findall(f.whitespace_before_params, m.Comment())]
+        out += [c.value for c in m.findall(f.params, m.Comment())]
+        if f.body.header.comment is not None:
+            out.append(f.body.header.comment.value)
+        return out
+
+    def _constant(self, name: str):
+        """The value node of a module-level `NAME = ...`, or None."""
         for st in self.module.body:
             if not isinstance(st, cst.SimpleStatementLine):
                 continue
             for small in st.body:
                 if (isinstance(small, cst.Assign) and len(small.targets) == 1
                         and isinstance(small.targets[0].target, cst.Name)
-                        and small.targets[0].target.value == "INPUT_SHAPE"
-                        and isinstance(small.value, (cst.Tuple, cst.List))):
-                    try:
-                        return tuple(int(e.value.value, 0) for e in small.value.elements)
-                    except (AttributeError, ValueError):
-                        return None
+                        and small.targets[0].target.value == name):
+                    return small.value
         return None
 
+    def declared_inputs(self) -> dict[str, Entry]:
+        """Shape and dtype of each forward() argument as the file declares them.
+
+        From (later wins, field by field) a module-level INPUT_SHAPE / INPUT_DTYPE (a tuple or
+        a string is the first required argument's; a dict maps argument names), then comments
+        on the def line(s): `def forward(self, x, mask):  # x: [16] long, mask: [16] bool`.
+        A comment entry whose name is not an argument fills the next required argument, so
+        `def forward(self, inp):  # x: [1, 28, 28]` keeps working.
+        """
+        args = self.forward_args()
+        names = {a.name for a in args}
+        shapes: list[Entry] = []
+        node = self._constant("INPUT_SHAPE")
+        if isinstance(node, (cst.Tuple, cst.List)):
+            dims = _int_tuple(node)
+            if dims is not None:
+                shapes.append(Entry(None, dims))
+        elif isinstance(node, cst.Dict):
+            for k, v in _dict_items(node):
+                dims = _int_tuple(v) if isinstance(v, (cst.Tuple, cst.List)) else None
+                if k is not None and dims is not None:
+                    shapes.append(Entry(k, dims))
+        dtypes: list[Entry] = []
+        node = self._constant("INPUT_DTYPE")
+        if isinstance(node, cst.SimpleString):
+            dtypes.append(Entry(None, None, node.evaluated_value))
+        elif isinstance(node, cst.Dict):
+            for k, v in _dict_items(node):
+                if k is not None and isinstance(v, cst.SimpleString):
+                    dtypes.append(Entry(k, None, v.evaluated_value))
+        comments: list[Entry] = []
+        for text in self._forward_comments():
+            for hit in INPUT_ENTRY.finditer(text):
+                name = hit.group(1) if hit.group(1) in names else None
+                dims = tuple(int(v) for v in hit.group(2).replace(" ", "").split(",") if v.strip())
+                comments.append(Entry(name, dims, hit.group(3)))
+        # assigned separately, so an unnamed INPUT_SHAPE and INPUT_DTYPE both mean the first input
+        return combine([assign(e, args, "", strict=False, unnamed_to_required=True)
+                        for e in (shapes, dtypes, comments)])
+
+    def input_spec(self, override=None) -> list[tuple[Arg, Entry]]:
+        """The inputs forward() runs with: every required argument, plus optional ones that have
+        a shape. `override` (any form wb.inputs.normalize takes, e.g. (1, 28, 28) or
+        "img=3,32,32 meta=10") wins over the file's declarations, field by field.
+        Raises WorkbenchError for a required argument without a shape.
+        """
+        args = self.forward_args()
+        given = assign(normalize(override), args, "--input", strict=True)
+        spec = combine([self.declared_inputs(), given])
+        out: list[tuple[Arg, Entry]] = []
+        for a in args:
+            e = spec.get(a.name)
+            if e is not None and e.shape is not None:
+                out.append((a, Entry(a.name, e.shape, e.dtype)))
+            elif a.required:
+                raise WorkbenchError(self._missing_shape(a, args))
+        return out
+
+    def _missing_shape(self, arg: Arg, args: list[Arg]) -> str:
+        required = [a for a in args if a.required]
+        if len(args) == 1:
+            return ("unknown input shape: add a comment like `def forward(self, x):  # x: [1, 28, 28]` "
+                    "or pass --input 1,28,28")
+        sig = ", ".join(["self"] + [a.name for a in required])
+        example = ", ".join(f"{a.name}: [...]" for a in required)
+        const = ", ".join(f"{a.name!r}: (...)" for a in required)
+        return (f"unknown input shape for forward() argument {arg.name!r}: give every input a shape, "
+                f"e.g. `def forward({sig}):  # {example}` or INPUT_SHAPE = {{{const}}}, "
+                f"or pass --input {arg.name}=...")
+
+    def input_shape(self) -> tuple[int, ...] | None:
+        """The first input's declared shape: from `def forward(self, x):  # x: [1, 28, 28]`,
+        or a module-level INPUT_SHAPE. declared_inputs() has every input."""
+        e = self._first_declared()
+        return e.shape if e is not None else None
+
     def input_dtype(self) -> str | None:
-        """The input's dtype name, for inputs that are not float (e.g. token ids).
+        """The first input's dtype name, for inputs that are not float (e.g. token ids).
 
         From `def forward(self, x):  # x: [16] long`, or a module-level `INPUT_DTYPE = "long"`.
         None means the default (float32).
         """
-        if self.forward is not None:
-            comment = self.forward.body.header.comment
-            if comment is not None:
-                hit = INPUT_DTYPE_COMMENT.search(comment.value)
-                if hit:
-                    return hit.group(1)
-        for st in self.module.body:
-            if not isinstance(st, cst.SimpleStatementLine):
-                continue
-            for small in st.body:
-                if (isinstance(small, cst.Assign) and len(small.targets) == 1
-                        and isinstance(small.targets[0].target, cst.Name)
-                        and small.targets[0].target.value == "INPUT_DTYPE"
-                        and isinstance(small.value, cst.SimpleString)):
-                    return small.value.evaluated_value
-        return None
+        e = self._first_declared()
+        return e.dtype if e is not None else None
+
+    def _first_declared(self) -> Entry | None:
+        args = self.forward_args()
+        first = next((a for a in args if a.required), args[0] if args else None)
+        return self.declared_inputs().get(first.name) if first is not None else None
 
     def forward_lines(self) -> list[cst.SimpleStatementLine]:
         return list(simple_statements(self.forward.body)) if self.forward is not None else []
@@ -406,6 +496,23 @@ class Parsed:
 
 
 _KEEP_ALWAYS = {"INPUT_SHAPE", "INPUT_DTYPE", "__all__"}
+
+
+def _int_tuple(node) -> tuple[int, ...] | None:
+    try:
+        return tuple(int(e.value.value, 0) for e in node.elements)
+    except (AttributeError, ValueError):
+        return None
+
+
+def _dict_items(node: cst.Dict) -> list[tuple[str | None, cst.CSTNode]]:
+    """(string key, value node) of a dict literal; the key is None when it is not a plain string."""
+    out = []
+    for el in node.elements:
+        if isinstance(el, cst.DictElement):
+            key = el.key.evaluated_value if isinstance(el.key, cst.SimpleString) else None
+            out.append((key, el.value))
+    return out
 
 
 def _definition_like(st) -> bool | str:

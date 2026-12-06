@@ -185,12 +185,26 @@ def _cut(s: str, n: int) -> str:
 
 
 def _parse_input(s):
-    if not s:
+    """`--input` for training: one shape (`1,28,28` or `x=1,28,28`)."""
+    from .inputs import parse
+
+    return train_input_shape(parse(s))
+
+
+def train_input_shape(entries) -> list[int] | None:
+    """The one input shape the trainer can use from input entries (wb.inputs). The trainer
+    feeds one float input, so several inputs or a dtype are refused with a clear message."""
+    from .inputs import format_entries
+
+    if not entries:
         return None
-    try:
-        return [int(v) for v in s.replace("[", "").replace("]", "").split(",") if v.strip()]
-    except ValueError:
-        raise WorkbenchError(f"--input should look like 1,28,28 (got {s!r})") from None
+    if len(entries) > 1:
+        raise WorkbenchError(f"wb train supports models with one input (got --input {format_entries(entries)}); "
+                             "train a multi-input model with your own loop and wb.init()/wb.log()")
+    if entries[0].dtype or entries[0].shape is None:
+        raise WorkbenchError(f"wb train feeds float inputs, so --input takes a shape only "
+                             f"(got {format_entries(entries)})")
+    return list(entries[0].shape)
 
 
 # --------------------------------------------------------------------------- train
