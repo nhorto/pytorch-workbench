@@ -63,7 +63,9 @@ npm run typecheck
 | `src/editor/` | `CodeEditor` (CodeMirror 6, Python, Vim toggle), theme, shape-hint/error/selection decorations |
 | `src/model/` | `LayerList`, `Inspector`, `EditPreview` (dry run: notes, ripple, diff), `HistoryPanel`, `useEditFlow` |
 | `src/shell/` | `Header`, `StageSlot` and the stage contract |
-| `src/stage/` | The 3D feature-map stage. It is built separately, not in this package |
+| `src/stage/` | The 3D feature-map stage. It is built separately, not in this package. `compat.ts` refuses a probe made from a different model (another class, other layers or shapes) |
+| `src/train/` | The Train tab: settings and Start/Stop (`POST /api/train`, read-only while a run is live), the run dashboard (status, step/total, ETA, health, uPlot loss and accuracy charts from stored and live metrics), and the Model/Train/Runs tabs |
+| `src/runs/` | The Runs tab: the run list, compare two runs (settings, layer-level code changes, diff, metric overlay), restore a checkpoint's code and/or weights, and the snapshot scrubber that plays a run's saved feature maps on its own stage |
 | `src/styles/tokens.css` | The shared palette and fonts as CSS variables |
 
 ### Versions and conflicts

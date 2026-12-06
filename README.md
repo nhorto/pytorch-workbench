@@ -248,6 +248,8 @@ local machine you can disable the check with `--no-token`. The server executes t
 | `GET /api/runs` | `{runs_dir, runs}` with the same rows as `wb runs --json` |
 | `GET /api/runs/{name}` | `{run, metrics}` |
 | `GET /api/runs/{a}/compare/{b}` | Run summaries, config and code diffs, and metrics as in `wb compare --json` |
+| `GET /api/runs/{name}/probes` | `{run, steps}`: the steps that have a saved feature-map snapshot (`runs/<name>/probes/`) |
+| `GET /api/runs/{name}/probes/{step}` | That snapshot: a probe report (`wb.probe/1`) plus `step`; 404 for a step without one |
 | `POST /api/train` | Trainer settings such as `{"dataset":"fake","max_steps":20}` → `{run}` on start |
 | `POST /api/runs/{name}/stop` | Writes the run's STOP file and returns `{run, stop_requested}` |
 | `POST /api/runs/{name}/restore` | `{step?, code, weights, base_version?}` → restore result with `version` for code restores |

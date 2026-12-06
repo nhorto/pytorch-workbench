@@ -16,6 +16,7 @@ import {
   buildLayout, emptyLayout, hasBars, place, receptiveField, stationsForPath,
   type Layout, type Place, type Placement, type Station,
 } from "./layout";
+import { probeMismatch } from "./compat";
 import { stationNote, stationTitle, summary } from "./labels";
 import { COLORS, FONT, disposeObject, makeCells, makeHeat, textSprite, voxelMaterial, type Cells, type Heat, type MixUniform } from "./materials";
 import { decodeTensor, softmax } from "./probe";
@@ -126,6 +127,7 @@ export function createStage(container: HTMLElement, opts: StageOptions = {}): St
   let sweep = 0;
   let labelFloor = 0;
   let autoFit = true;
+  let refusal: string | null = null;
   let lastSweepCell = -1;
 
   controls.addEventListener("change", () => { dirty = true; });
@@ -193,10 +195,13 @@ export function createStage(container: HTMLElement, opts: StageOptions = {}): St
     return { st, p, group, wire, dashed, baseColor, pick, label, note: null, noteText: "", data: null, sig: "", dropped: false };
   }
 
-  /** The probe to draw: none when it belongs to another model class. */
+  /**
+   * The probe to draw: none when it belongs to another model (another class, or layers and
+   * shapes that changed since a saved snapshot was made). `refusal` says why.
+   */
   function currentProbe(): Probe | null {
-    if (probe && desc?.class && probe.class && probe.class !== desc.class) return null;
-    return probe;
+    refusal = probeMismatch(desc, probe);
+    return refusal ? null : probe;
   }
 
   function noteFor(v: View, d: StationData | null, p: Probe | null): string {
@@ -401,7 +406,7 @@ export function createStage(container: HTMLElement, opts: StageOptions = {}): St
       mix.value = 1;
       for (const v of views) if (v.bars) setBarLengths(v.bars, 1);
     }
-    hud.setSummary(summary(layout, data, p));
+    hud.setSummary(refusal ? `${refusal} Showing shapes only.` : summary(layout, data, p), !!refusal);
     paintSelection();
     dirty = true;
   }
@@ -741,6 +746,7 @@ export function createStage(container: HTMLElement, opts: StageOptions = {}): St
     frame(fitTarget(pts, DIRS[p], selected.length ? 2.4 : 1.08), false);
   }
 
+  let shownSize = false;
   function resize() {
     const w = Math.max(1, container.clientWidth), h = Math.max(1, container.clientHeight);
     renderer.setSize(w, h, false);
@@ -751,6 +757,12 @@ export function createStage(container: HTMLElement, opts: StageOptions = {}): St
     cam.bottom = -VIEW / 2;
     cam.updateProjectionMatrix();
     dirty = true;
+    // Fitted while hidden (a tab with display: none has no size): fit again once it shows.
+    const visible = w > 2 && h > 2;
+    if (visible && !shownSize && autoFit && views.length) {
+      frame(fitTarget(allPoints(DIRS[preset]), DIRS[preset], 1.08), true);
+    }
+    shownSize = visible;
   }
 
   // ------------------------------------------------------------------ input
@@ -877,7 +889,10 @@ function makeHud(container: HTMLElement) {
   const api = {
     root,
     onPreset: null as null | ((p: Preset | "fit") => void),
-    setSummary(text: string) { sum.textContent = text; },
+    setSummary(text: string, warn = false) {
+      sum.textContent = text;
+      sum.style.color = warn ? "#ffd35a" : "#a59d90";
+    },
     setPreset(p: Preset) {
       for (const [k, b] of buttons) {
         const on = k === p;
@@ -899,7 +914,7 @@ function makeHud(container: HTMLElement) {
     bar.appendChild(b);
   }
   const hint = document.createElement("div");
-  hint.style.cssText = "position:absolute;left:10px;bottom:8px;";
+  hint.style.cssText = "position:absolute;left:10px;bottom:8px;max-width:38%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
   hint.textContent = "drag to orbit · right-drag to pan · scroll to zoom · click a block";
   const sum = document.createElement("div");
   sum.style.cssText = "position:absolute;right:10px;bottom:8px;text-align:right;max-width:60%;color:#a59d90;";

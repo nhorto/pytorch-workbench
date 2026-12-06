@@ -14,10 +14,14 @@ import { LayerList } from "./model/LayerList";
 import { useEditFlow } from "./model/useEditFlow";
 import { Header } from "./shell/Header";
 import { StageSlot } from "./shell/StageSlot";
+import { RunsView } from "./runs/RunsView";
+import { TrainView } from "./train/TrainView";
+import { ViewTabs, type AppView } from "./train/ViewTabs";
 
 export function App() {
   const deps = useDeps();
   const [tab, setTab] = useState<"inspect" | "history">("inspect");
+  const [view, setView] = useState<AppView>("model");
   const onApplied = useCallback((intent: EditIntent) => {
     // Follow the layer through a rename or an add.
     if (intent.op === "rename") deps.dispatch({ type: "select", path: intent.new_name });
@@ -28,7 +32,9 @@ export function App() {
   return (
     <div className="app">
       <Header />
-      <main className="app-main">
+      <ViewTabs view={view} onChange={setView} />
+      {view === "train" ? <TrainView /> : view === "runs" ? <RunsView /> : null}
+      <main className="app-main" hidden={view !== "model"}>
         <aside className="panel panel--left" aria-label="Layers">
           <LayerList />
           <div className="tabs" role="tablist">
