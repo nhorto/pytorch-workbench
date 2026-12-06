@@ -83,6 +83,7 @@ wb train --dataset fake                    # offline: seeded random data shaped 
 wb train --resume calm-otter@400 --max-steps 900
 wb runs                                    # table, with what changed in the code vs the previous run
 wb show calm-otter
+wb report calm-otter --html calm-otter.html  # shareable metrics, feature maps and model code
 wb compare calm-otter brisk-heron          # config diff, layer-level code diff, metrics side by side
 wb restore calm-otter@400                  # code + weights back; the current file goes to .wb/backups/
 wb stop calm-otter                         # a running run saves a checkpoint and ends as "stopped"
@@ -113,6 +114,9 @@ wb.finish()
 In Python: `wb.train(path, {"dataset": "fake", "max_steps": 50}, callbacks={"on_checkpoint": fn})`,
 `wb.RunStore("runs").list()`, `wb.get_dataset("mnist", "val")`, `wb.sample("mnist", 7)`.
 MNIST is downloaded once to `~/.cache/wb/datasets` (or `$WB_CACHE`).
+
+`wb report RUN` writes a standalone HTML report to `runs/<name>/report.html`. Open
+it locally to inspect metrics and scrub through the saved feature-map snapshots.
 
 ## Tests
 

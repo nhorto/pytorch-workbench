@@ -14,12 +14,12 @@ import contextlib
 import difflib
 import io
 
-from .describe import describe
-
 
 def _layers(code: str) -> tuple[dict | None, str]:
     """path -> {"type", "args": {name: code}}, plus the input shape and forward lines, or None."""
     try:
+        from .describe import describe
+
         with contextlib.redirect_stdout(io.StringIO()):
             d = describe(code)
         return d, "describe"
@@ -53,17 +53,19 @@ def _fmt_shape(s) -> str:
     return "[" + ", ".join(map(str, s)) + "]" if s else "?"
 
 
-def code_changes(old: str, new: str, a_name: str = "a", b_name: str = "b") -> dict:
-    """Layer-level changes from `old` to `new`, a one-line summary, and the unified diff."""
-    diff = "".join(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
-                                        f"{a_name}/model.py", f"{b_name}/model.py"))
-    if diff and not diff.endswith("\n"):
-        diff += "\n"
+def code_changes(old: str, new: str, a_name: str = "a", b_name: str = "b", *,
+                 line_only: bool = False) -> dict:
+    """Report a summary and unified diff, with layer changes unless line_only is set."""
+    delta = difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                 f"{a_name}/model.py", f"{b_name}/model.py")
+    diff = "".join(line if line.endswith(("\n", "\r")) else line + "\n\\ No newline at end of file\n"
+                   for line in delta)
     added = sum(1 for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
     removed = sum(1 for l in diff.splitlines() if l.startswith("-") and not l.startswith("---"))
-    out = {"same": old == new, "layers": [], "lines": {"added": added, "removed": removed},
-           "diff": diff, "summary": "same code", "method": "lines"}
-    if old == new:
+    same = old == new
+    out = {"same": same, "layers": [], "lines": {"added": added, "removed": removed},
+           "diff": diff, "summary": "same code" if same else f"+{added} −{removed} lines", "method": "lines"}
+    if same or line_only:
         return out
 
     da, ma = _layers(old)
@@ -112,6 +114,4 @@ def code_changes(old: str, new: str, a_name: str = "a", b_name: str = "b") -> di
     out["layers"] = changes
     if changes:
         out["summary"] = ", ".join(c["text"] for c in changes)
-    else:
-        out["summary"] = f"+{added} −{removed} lines"
     return out

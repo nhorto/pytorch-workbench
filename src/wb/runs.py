@@ -738,34 +738,43 @@ class RunStore:
             prev = r
         return None
 
-    def changes(self, a: dict, b: dict, con: sqlite3.Connection | None = None) -> dict:
-        """Code changes from run a to run b (cached in the index by code hash)."""
+    def changes(self, a: dict, b: dict, con: sqlite3.Connection | None = None, *,
+                line_only: bool = False) -> dict:
+        """Code changes from a to b. A line-only comparison reads code without executing it."""
         ha, hb = a.get("code_hash"), b.get("code_hash")
         if not ha or not hb:
             return {"same": None, "layers": [], "summary": "no code snapshot", "lines": None, "diff": ""}
-        own = con is None
-        con = con or self.sync()
+        own = con is None and not line_only
+        if own:
+            con = self.sync()
         try:
+            if line_only:
+                return self._read_changes(a, b, line_only=True)
             row = con.execute("SELECT json FROM changes WHERE a = ? AND b = ?", (ha, hb)).fetchone()
             if row:
                 ch = json.loads(row["json"])
             else:
-                from .codediff import code_changes  # imports torch; only on a cache miss
-
-                ca = (self.root / a["name"] / "model.py").read_bytes()
-                cb = (self.root / b["name"] / "model.py").read_bytes()
-                ch = code_changes(_decode(ca), _decode(cb))
+                ch = self._read_changes(a, b)
                 con.execute("INSERT OR REPLACE INTO changes VALUES (?, ?, ?)", (ha, hb, json.dumps(ch)))
                 con.commit()
             # the cache is keyed by code hash, so label the diff with these two runs
-            if ch.get("diff", "").startswith("--- a/model.py\n+++ b/model.py\n"):
-                ch["diff"] = f"--- {a['name']}/model.py\n+++ {b['name']}/model.py\n" + ch["diff"][30:]
+            prefix = "--- a/model.py\n+++ b/model.py\n"
+            if ch.get("diff", "").startswith(prefix):
+                ch["diff"] = f"--- {a['name']}/model.py\n+++ {b['name']}/model.py\n" + ch["diff"][len(prefix):]
             return ch
         except FileNotFoundError:
             return {"same": None, "layers": [], "summary": "snapshot missing", "lines": None, "diff": ""}
         finally:
             if own:
                 con.close()
+
+    def _read_changes(self, a: dict, b: dict, *, line_only: bool = False) -> dict:
+        from .codediff import code_changes
+
+        ca = (self.root / a["name"] / "model.py").read_bytes()
+        cb = (self.root / b["name"] / "model.py").read_bytes()
+        labels = (a["name"], b["name"]) if line_only else ("a", "b")
+        return code_changes(_decode(ca), _decode(cb), *labels, line_only=line_only)
 
     def table(self, status: str | None = None) -> list[dict]:
         """One summary row per run (what `wb runs` shows), oldest first."""
