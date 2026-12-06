@@ -12,7 +12,8 @@ producer. In-place ops (`x += y`, `relu_`) produce a new value of the same tenso
 
 Nodes
     kind    "input" | "module" | "function" | "method" | "param" | "const" | "output"
-            module: a call of a built-in torch.nn layer (the layer is the node; the ops
+            input: one per forward() input, named after its argument, first in the list
+            (`forward(self, x, mask)` has two). module: a call of a built-in torch.nn layer (the layer is the node; the ops
             inside its forward are not separate nodes). function: F.* / torch.* calls.
             method: tensor methods and operators (`+` is "add", `@` is "matmul").
             param: a parameter or buffer used directly in forward() (e.g. `x + self.pos`).
@@ -24,7 +25,7 @@ Nodes
     shape   output shape, batch dim stripped for values that carry the batch; a list of
             shapes when a node has several tensor outputs (e.g. split)
     group   id of the innermost group it belongs to, or None at the top level
-    rank    longest-path depth from the input (input = 0); nodes that don't depend on the
+    rank    longest-path depth from the inputs (inputs = 0); nodes that don't depend on an
             input (params, constants) sit one rank before their first consumer
     lane    0 on the main chain (the longest input-to-output path), 1, 2, ... for branches
     minor   True for ops with no tensor inputs (torch.arange, torch.zeros, ...)
@@ -62,9 +63,9 @@ their output treated as their input. A graph bigger than `max_nodes` is cut to t
 `max_nodes` nodes in execution order and says so in "capped".
 
 Not handled: data-dependent control flow (only the path taken for this one input is
-recorded), modules called via .forward() (no hooks: their ops appear ungrouped),
-models whose forward() takes several tensors (one input, like trace.py), and tensors
-created without tensor inputs that carry a batch dim (their shapes are shown unstripped).
+recorded), modules called via .forward() (no hooks: their ops appear ungrouped), and
+tensors created without tensor inputs that carry a batch dim (their shapes are shown
+unstripped).
 """
 from __future__ import annotations
 
@@ -79,7 +80,7 @@ import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 
 from .source import Parsed
-from .trace import _adapt, build_model, error_info, resolve_input_dtype, resolve_input_shape
+from .trace import _adapt, build_model, call_args, error_info, resolve_inputs
 
 FORMAT = "wb.graph/1"
 
@@ -338,11 +339,13 @@ class _Builder:
             self.edges.append({"src": src, "dst": dst, "src_port": src_port, "dst_port": port,
                                "shape": self.shape(v), "kind": "data"})
 
-    def run(self, input_value, input_name, input_line, out_values, out_line):
+    def run(self, inputs, input_line, out_values, out_line):
+        """inputs: [(value id, name)], one "input" node each (nodes 0..len(inputs)-1)."""
         for c in self.rec.calls:
             c.atomic = c.builtin and not c.child_called
             c.swallowed = c.parent is not None and (c.parent.atomic or c.parent.swallowed)
-        self.add("input", input_name, input_line, None, [input_value])
+        for value, name in inputs:
+            self.add("input", name, input_line, None, [value])
         for ev in self.rec.events:
             if ev[0] == "op":
                 _, kind, name, ins, outs, line, top = ev
@@ -400,14 +403,15 @@ def _adjacency(n: int, edges, keep=None):
     return [[s for _, s in sorted(p)] for p in preds], succs
 
 
-def _ranks(order, preds, succs, start) -> tuple[dict, dict]:
-    """Longest-path rank from `start` (in `order`, a topological order), and reachability.
+def _ranks(order, preds, succs, starts) -> tuple[dict, dict]:
+    """Longest-path rank from the `starts` (the input nodes; `order` is a topological order),
+    and reachability.
 
-    Nodes that don't depend on `start` go one rank before their earliest consumer."""
+    Nodes that don't depend on any start go one rank before their earliest consumer."""
     reach: dict[int, bool] = {}
     rank: dict[int, int | None] = {}
     for i in order:
-        reach[i] = i == start or any(reach.get(p, False) for p in preds[i])
+        reach[i] = i in starts or any(reach.get(p, False) for p in preds[i])
         if reach[i]:
             rank[i] = max((rank[p] for p in preds[i] if reach.get(p)), default=-1) + 1
     for i in reversed(order):
@@ -423,12 +427,12 @@ def _ranks(order, preds, succs, start) -> tuple[dict, dict]:
     return rank, reach
 
 
-def _mark_skips(nodes, edges, start):
+def _mark_skips(nodes, edges, starts):
     """Set kind "skip" on edges that jump over layers (rule in the module docstring)."""
     n = len(nodes)
     order = list(range(n))
     preds, succs = _adjacency(n, edges)
-    rank, reach = _ranks(order, preds, succs, start)
+    rank, reach = _ranks(order, preds, succs, starts)
     layer = [nd["kind"] == "module" for nd in nodes]
     below = [0] * n    # bitset: every node reachable from i
     below_l = [0] * n  # bitset: nodes reachable from i by a path with a layer strictly between
@@ -551,12 +555,12 @@ def _collapse_repeats(nodes, edges, groups, alive) -> tuple[list[dict], int]:
     return edges, hidden
 
 
-def _layout(nodes, edges, alive, start):
+def _layout(nodes, edges, alive, starts):
     """rank and lane for every shown node; returns the main chain (node indices)."""
     order = sorted(alive)
     n = len(nodes)
     preds, succs = _adjacency(n, edges, alive)
-    rank, reach = _ranks(order, preds, succs, start if start in alive else -1)
+    rank, reach = _ranks(order, preds, succs, set(starts) & alive)
     ends = [i for i in order if nodes[i]["kind"] == "output"] or \
         sorted((i for i in order if reach[i]), key=lambda i: (rank[i], i))[-1:]
     main = []
@@ -612,11 +616,12 @@ def graph_of(parsed: Parsed, input_shape=None, filename: str = "model.py",
     clock = time.perf_counter
     t0 = clock()
     timings: dict[str, float] = {}
-    shape = resolve_input_shape(parsed, input_shape)
-    dtype = resolve_input_dtype(parsed)
+    inputs = resolve_inputs(parsed, input_shape)
     filename = os.path.abspath(filename)
-    res = {"format": FORMAT, "class": parsed.class_name, "input_shape": list(shape),
-           "input_dtype": str(dtype).replace("torch.", ""), "nodes": [], "edges": [], "groups": [],
+    first = inputs[0].to_dict() if inputs else {"shape": [], "dtype": None}
+    res = {"format": FORMAT, "class": parsed.class_name, "input_shape": first["shape"],
+           "input_dtype": first["dtype"], "inputs": [i.to_dict() for i in inputs],
+           "nodes": [], "edges": [], "groups": [],
            "main": [], "counts": {}, "capped": None, "error": None, "timings_ms": timings}
 
     ret_line = []
@@ -643,14 +648,20 @@ def graph_of(parsed: Parsed, input_shape=None, filename: str = "model.py",
         if path:
             handles.append(mod.register_forward_pre_hook(partial(rec.pre, path), with_kwargs=True))
             handles.append(mod.register_forward_hook(partial(rec.post, path)))
-    x = torch.empty((1, *shape), device="meta", dtype=dtype)
-    x_value = rec.new_value(x, True)
+    in_values = []
+
+    def make(i):
+        t = torch.empty((1, *i.shape), device="meta", dtype=i.dtype)
+        in_values.append((rec.new_value(t, True), i.name))
+        return t
+
+    args, kwargs = call_args(inputs, make)
     out_values = None
     try:
         # torch.device: tensors made in forward() without a device (torch.zeros(...)) land on
         # meta too, instead of failing to mix with meta tensors
         with torch.no_grad(), torch.device("meta"), _Mode(rec):
-            out = model(x)
+            out = model(*args, **kwargs)
         out_values = [rec.value(v) for v in _tensors(out)]
     except Exception as exc:
         res["error"] = error_info(exc, filename)
@@ -661,12 +672,12 @@ def graph_of(parsed: Parsed, input_shape=None, filename: str = "model.py",
     timings["forward"] = round((t1 - t) * 1000, 2)
 
     fwd = parsed.forward
-    params = fwd.params.params if fwd is not None else []
     b = _Builder(rec)
-    b.run(x_value, params[1].name.value if len(params) > 1 else "x",
-          parsed.line(fwd) if fwd is not None else None, out_values, ret_line[-1] if ret_line else None)
+    b.run(in_values, parsed.line(fwd) if fwd is not None else None, out_values,
+          ret_line[-1] if ret_line else None)
     nodes, edges, groups = b.nodes, b.edges, b.groups
-    _mark_skips(nodes, edges, 0)
+    starts = set(range(len(in_values)))  # the input nodes come first
+    _mark_skips(nodes, edges, starts)
 
     alive = set(range(len(nodes)))
     hidden = 0
@@ -679,7 +690,7 @@ def graph_of(parsed: Parsed, input_shape=None, filename: str = "model.py",
                          "note": f"showing the first {len(alive)} of {total} nodes in execution order; "
                                  "pass a larger max_nodes to see the rest"}
     edges = [e for e in edges if e["src"] in alive and e["dst"] in alive]
-    main = _layout(nodes, edges, alive, 0)
+    main = _layout(nodes, edges, alive, starts)
 
     members = _descendants(nodes, groups, alive)
     nid = lambda i: f"n{i}"  # noqa: E731  (ids follow execution order and stay stable when collapsing)

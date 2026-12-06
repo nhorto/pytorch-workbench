@@ -83,45 +83,53 @@ def _num(x) -> str:
 
 def print_table(r: dict, path: str) -> None:
     inp = r["input"] or {}
-    what = {"digit": f"digit {inp.get('digit')}", "image": inp.get("path"), "npy": inp.get("path"),
-            "sample": "sample", "noise": "noise"}.get(inp.get("source"), "-")
+    def what(i):
+        return {"digit": f"digit {i.get('digit')}", "image": i.get("path"), "npy": i.get("path"),
+                "sample": "sample", "noise": "noise", "tokens": "token ids", "mask": "mask"}.get(i.get("source"), "-")
+
     w = r["weights"] or {}
     wtxt = f"random (seed {r['seed']})" if w.get("source") == "random" else w.get("path", "state_dict")
-    print(f"{r['class']}  {path}   input {_shape(r['input_shape'])} ({what}, normalize {inp.get('normalize')})"
-          f" → output {_shape(r['output_shape'])}   weights {wtxt}")
+    many = r.get("inputs") or []
+    if len(many) > 1:
+        given = "inputs " + ", ".join(f"{i['name']} {_shape(i['shape'])} {i['dtype']} ({what(i)})" for i in many)
+    else:
+        given = f"input {_shape(r['input_shape'])} ({what(inp)}, normalize {inp.get('normalize')})"
+    print(f"{r['class']}  {path}   {given} → output {_shape(r['output_shape'])}   weights {wtxt}")
     for key in ("missing", "unexpected"):
         if w.get(key):
             print(f"  {key} keys: {', '.join(w[key])}")
     for m in w.get("mismatched", []):
         print(f"  not loaded (shape): {m['key']} file {_shape(m['got'])} vs model {_shape(m['expected'])}")
-    for n in inp.get("notes", []):
-        print(f"  input: {n}")
+    for i in many if len(many) > 1 else [inp]:
+        for n in i.get("notes", []):
+            print(f"  input{' ' + i['name'] if len(many) > 1 else ''}: {n}")
     print()
     t = r["tensors"]
     rows = [("step", "shape", "mean", "std", "zero%", "kept")]
     seen = set()
+    pairs = []  # (row name, tensor id): the first tensor of each step, every input
     for step in r["steps"]:
         if step["kind"] == "module":
-            ids = step["outputs"]
-            name = f"{step['path']} ({step['type']})"
+            pairs += [(f"{step['path']} ({step['type']})", tid) for tid in step["outputs"][:1]]
         elif step["kind"] == "line":
             ids = [v for v in step["values"].values() if isinstance(v, str)]
-            name = f"L{step['line']}  {step['code']}"
+            pairs += [(f"L{step['line']}  {step['code']}", tid) for tid in ids[:1]]
         else:
-            ids, name = list(step["values"].values()), "input"
+            vals = step["values"]
+            pairs += [(f"input {k}" if len(vals) > 1 else "input", tid) for k, tid in vals.items()]
+    for name, tid in pairs:
         if len(name) > 44:
             name = name[:43] + "…"
-        for tid in ids[:1]:
-            td = t[tid]
-            s = td["stats"]
-            kept = "same" if tid in seen else ""
-            if not kept and td.get("channels_total") and len(td["channels_shown"]) < td["channels_total"]:
-                kept = f"{len(td['channels_shown'])}/{td['channels_total']} ch"
-            if s["nan"] or s["inf"]:
-                kept += f" NaN {s['nan']} inf {s['inf']}"
-            seen.add(tid)
-            rows.append((name, _shape(td["shape"]), _num(s["mean"]), _num(s["std"]),
-                         f"{s['zero_frac'] * 100:.1f}", kept.strip()))
+        td = t[tid]
+        s = td["stats"]
+        kept = "same" if tid in seen else ""
+        if not kept and td.get("channels_total") and len(td["channels_shown"]) < td["channels_total"]:
+            kept = f"{len(td['channels_shown'])}/{td['channels_total']} ch"
+        if s["nan"] or s["inf"]:
+            kept += f" NaN {s['nan']} inf {s['inf']}"
+        seen.add(tid)
+        rows.append((name, _shape(td["shape"]), _num(s["mean"]), _num(s["std"]),
+                     f"{s['zero_frac'] * 100:.1f}", kept.strip()))
     widths = [max(len(r_[i]) for r_ in rows) for i in range(len(rows[0]))]
     for row in rows:
         cells = [row[0].ljust(widths[0]), row[1].ljust(widths[1])] + \

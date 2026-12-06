@@ -27,7 +27,7 @@ from .trace import TraceResult, is_dims, trace
 @dataclass
 class Options:
     class_name: str | None = None
-    input_shape: tuple[int, ...] | None = None
+    input_shape: object = None  # a shape for the first input, or several inputs (see wb.inputs)
     filename: str = "model.py"
 
 

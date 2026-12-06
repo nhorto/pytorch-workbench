@@ -60,6 +60,7 @@ class TraceResult:
     fixes: list[Fix] = field(default_factory=list)
     error: dict | None = None                               # {"line", "message"}
     total_params: int = 0
+    inputs: list[dict] = field(default_factory=list)        # [{name, shape, dtype}] per forward() input
 
     def shapes_before(self, path: str) -> list[list[int]]:
         """Plain shapes seen before `path` first ran, oldest first."""
@@ -69,6 +70,7 @@ class TraceResult:
     def to_dict(self) -> dict:
         return {
             "input_shape": self.input_shape,
+            "inputs": self.inputs,
             "output_shape": self.output_shape,
             "line_shapes": {str(k): v for k, v in sorted(self.line_shapes.items())},
             "modules": self.modules,
@@ -213,30 +215,82 @@ def _adapt(mod: nn.Module, x) -> tuple[str, int, int] | None:
 # --------------------------------------------------------------------------- run
 
 
-def resolve_input_shape(parsed: Parsed, input_shape=None) -> tuple[int, ...]:
-    """The input shape without batch: the argument, else the forward() comment / INPUT_SHAPE."""
-    shape = tuple(input_shape or parsed.input_shape() or ())
-    if not shape:
-        raise WorkbenchError("unknown input shape: add a comment like `def forward(self, x):  # x: [1, 28, 28]` "
-                             "or pass --input 1,28,28")
-    return shape
+@dataclass
+class ModelInput:
+    """One tensor that forward() is called with (shape without the batch dim)."""
+    name: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    keyword: bool = False  # passed as name=tensor (after a skipped optional argument, or keyword-only)
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "shape": list(self.shape), "dtype": dtype_name(self.dtype)}
 
 
-def resolve_input_dtype(parsed: Parsed, dtype=None) -> torch.dtype:
-    """The input dtype: the argument, else `# x: [16] long` / INPUT_DTYPE, else float32.
+def dtype_name(dtype: torch.dtype) -> str:
+    return str(dtype).replace("torch.", "")
 
-    Names are torch dtype names: "long" (int64, e.g. token ids for nn.Embedding), "int",
-    "float", "half", "bool", ...
-    """
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    name = dtype or parsed.input_dtype()
+
+def to_dtype(name) -> torch.dtype:
+    """A torch dtype from a name ("long", "bool", "torch.float16"); None means float32."""
+    if isinstance(name, torch.dtype):
+        return name
     if not name:
         return torch.float32
     found = getattr(torch, str(name).removeprefix("torch."), None)
     if not isinstance(found, torch.dtype):
-        raise WorkbenchError(f"unknown input dtype {name!r} (use a torch dtype name like long, int, float)")
+        raise WorkbenchError(f"unknown input dtype {name!r} (use a torch dtype name like long, int, float, bool)")
     return found
+
+
+def resolve_inputs(parsed: Parsed, input_shape=None) -> list[ModelInput]:
+    """Every input forward() is run with, in argument order (see Parsed.input_spec).
+
+    `input_shape` overrides the file: a shape for the first input, or several inputs by name
+    (wb.inputs). Optional arguments without a shape are left to their defaults; the inputs
+    after such a gap are passed by keyword.
+    """
+    spec = {a.name: e for a, e in parsed.input_spec(input_shape)}
+    out: list[ModelInput] = []
+    gap = False
+    for a in parsed.forward_args():
+        e = spec.get(a.name)
+        if e is None:  # an optional argument left to its default
+            gap = gap or a.kind != "keyword"
+            continue
+        if gap and a.kind == "posonly":
+            raise WorkbenchError(f"forward() argument {a.name!r} is positional-only and comes after an "
+                                 "optional argument without a shape; give that one a shape too")
+        out.append(ModelInput(a.name, tuple(e.shape), to_dtype(e.dtype), a.kind == "keyword" or gap))
+    return out
+
+
+def call_args(inputs: list[ModelInput], make) -> tuple[list, dict]:
+    """(args, kwargs) for forward(), with make(input) building each tensor."""
+    args, kwargs = [], {}
+    for i in inputs:
+        if i.keyword:
+            kwargs[i.name] = make(i)
+        else:
+            args.append(make(i))
+    return args, kwargs
+
+
+def resolve_input_shape(parsed: Parsed, input_shape=None) -> tuple[int, ...]:
+    """The first input's shape without batch: the argument, else the forward() comment / INPUT_SHAPE."""
+    inputs = resolve_inputs(parsed, input_shape)
+    if not inputs:
+        raise WorkbenchError("forward() takes no input")
+    return inputs[0].shape
+
+
+def resolve_input_dtype(parsed: Parsed, dtype=None) -> torch.dtype:
+    """The first input's dtype: the argument, else `# x: [16] long` / INPUT_DTYPE, else float32.
+
+    Names are torch dtype names: "long" (int64, e.g. token ids for nn.Embedding), "int",
+    "float", "half", "bool", ...
+    """
+    return to_dtype(dtype or parsed.input_dtype())
 
 
 def error_info(exc: BaseException, filename: str) -> dict:
@@ -273,9 +327,9 @@ def build_model(parsed: Parsed, filename: str, rec, ret, device: str | None = No
 
 def trace(parsed: Parsed, input_shape=None, filename: str = "model.py",
           tolerant: bool = True) -> TraceResult:
-    shape = resolve_input_shape(parsed, input_shape)
-    dtype = resolve_input_dtype(parsed)
-    res = TraceResult(input_shape=list(shape))
+    inputs = resolve_inputs(parsed, input_shape)
+    res = TraceResult(input_shape=list(inputs[0].shape) if inputs else [],
+                      inputs=[i.to_dict() for i in inputs])
     filename = os.path.abspath(filename)
 
     def rec(line, *vals):
@@ -323,7 +377,9 @@ def trace(parsed: Parsed, input_shape=None, filename: str = "model.py",
 
     try:
         with torch.no_grad():
-            out = model(torch.empty((1, *shape), device="meta", dtype=dtype))
+            args, kwargs = call_args(
+                inputs, lambda i: torch.empty((1, *i.shape), device="meta", dtype=i.dtype))
+            out = model(*args, **kwargs)
         res.output_shape = shape_of(out)
     except Exception as exc:
         fail(exc)

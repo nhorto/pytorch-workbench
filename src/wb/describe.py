@@ -80,7 +80,8 @@ def describe(code: str, class_name: str | None = None, input_shape=None,
         "class": p.class_name,
         "class_line": p.line(p.cls.name),
         "classes": [c.name.value for c in p.classes],
-        "input_shape": t.input_shape,
+        "input_shape": t.input_shape,  # the first input's, for single-input clients
+        "inputs": t.inputs,            # every forward() input: [{name, shape, dtype}]
         "output_shape": t.output_shape,
         "total_params": t.total_params,
         "layers": layers,

@@ -54,7 +54,13 @@ def _paint(text: str, code: str, on: bool) -> str:
 
 
 def _format_describe(d: dict, path: str, color: bool) -> str:
-    out = [f"{d['class']}  {path}:{d['class_line']}   input {_shape(d['input_shape'])} → "
+    inputs = d.get("inputs") or []
+    if len(inputs) > 1:
+        given = "inputs " + ", ".join(f"{i['name']} {_shape(i['shape'])}"
+                                      + ("" if i["dtype"] == "float32" else f" {i['dtype']}") for i in inputs)
+    else:
+        given = f"input {_shape(d['input_shape'])}"
+    out = [f"{d['class']}  {path}:{d['class_line']}   {given} → "
            f"output {_shape(d['output_shape'])}   {d['total_params']:,} params", ""]
     rows = [("line", "layer", "type", "arguments", "in", "out", "params")]
     for l in d["layers"]:
@@ -107,20 +113,22 @@ def _print_edit(r: EditResult, path: str, dry: bool, color: bool) -> None:
     print("dry run: nothing written" if dry else f"wrote {path}")
 
 
-def _parse_input(s: str | None):
-    if not s:
-        return None
-    try:
-        return tuple(int(v) for v in s.replace("[", "").replace("]", "").split(",") if v.strip())
-    except ValueError:
-        raise WorkbenchError(f"--input should look like 1,28,28 (got {s!r})") from None
+def _parse_input(s: str | list[str] | None):
+    """`--input` (repeatable) as options: a shape tuple for the plain `--input 1,28,28`,
+    else [{name, shape, dtype}] (see wb.inputs), e.g. from `--input img=3,32,32 --input meta=10`."""
+    from .inputs import cli_value
+
+    return cli_value(s)
 
 
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-f", "--file", default="model.py", help="model file (default: model.py)")
     common.add_argument("--class", dest="class_name", help="model class, if the file has several")
-    common.add_argument("--input", help="input shape without batch, e.g. 1,28,28")
+    common.add_argument("--input", action="append", metavar="[NAME=]SHAPE[:DTYPE]",
+                        help="input shape without batch, e.g. 1,28,28 or x=16:long; repeat it (or "
+                             "separate with spaces) for a forward() with several inputs: "
+                             "--input img=3,32,32 --input meta=10")
     common.add_argument("--json", action="store_true", help="print JSON for front ends")
     common.add_argument("--stdin", action="store_true",
                         help="read the code from stdin (e.g. an unsaved editor buffer); never writes the file")
