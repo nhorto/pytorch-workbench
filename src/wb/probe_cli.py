@@ -11,6 +11,8 @@ import json
 import os
 import sys
 
+from .errors import WorkbenchError
+
 
 def register(sub, common) -> None:
     """Add the `probe` subcommand to an argparse subparsers object."""
@@ -21,6 +23,11 @@ def register(sub, common) -> None:
                      help="synthetic hand-drawn digit to feed in (default 7)")
     src.add_argument("--image", metavar="PATH", help=".png/.jpg (resized to fit) or a model-ready .npy")
     p.add_argument("--weights", metavar="PATH", help=".safetensors or .pt state_dict (default: random init)")
+    p.add_argument("--run", metavar="RUN[@STEP]",
+                   help="use a run's checkpoint (default: its last) and its code snapshot")
+    p.add_argument("--current-code", action="store_true",
+                   help="with --run: use the current model file instead of the run's code snapshot")
+    p.add_argument("--runs", metavar="DIR", help="runs folder (default: runs/ next to the model file)")
     p.add_argument("--seed", type=int, default=0, help="seed for random init and noise (default 0)")
     p.add_argument("--max-channels", type=int, default=16, help="channels kept per tensor (default 16)")
     p.add_argument("--max-hw", type=int, default=64, help="largest map side kept (default 64)")
@@ -32,7 +39,23 @@ def register(sub, common) -> None:
 def run(args, code: str, opts: dict) -> int:
     from .probe import probe
 
-    r = probe(code, **opts, weights=args.weights, seed=args.seed, digit=args.digit, image=args.image,
+    weights = args.weights
+    if args.run:
+        from .runs import RunStore
+
+        if args.weights:
+            raise WorkbenchError("use either --run or --weights, not both")
+        store = RunStore(args.runs) if args.runs else RunStore.for_model(os.path.abspath(opts["filename"]))
+        found, step = store.resolve(args.run)
+        cp = found.checkpoint_at(step)
+        weights = str(found.dir / cp["weights"])
+        if not args.current_code:
+            snap = found.code()
+            if snap is not None:
+                code = snap.decode("utf-8-sig")
+                opts = {**opts, "filename": str(found.dir / "model.py")}
+
+    r = probe(code, **opts, weights=weights, seed=args.seed, digit=args.digit, image=args.image,
               max_channels=args.max_channels, max_hw=args.max_hw, max_vector=args.max_vector)
     if args.html:
         from .probe_html import to_html

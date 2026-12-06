@@ -43,9 +43,7 @@ import sys
 import time
 from pathlib import Path
 
-import torch
-
-from .source import WorkbenchError
+from .errors import WorkbenchError
 
 SCHEMA = 1
 STATUSES = ("running", "finished", "failed", "stopped", "diverged")
@@ -106,7 +104,8 @@ def code_hash(code: bytes) -> str:
 
 def clean(v):
     """Make a value JSON-safe: tensors -> numbers, NaN/inf -> "NaN"/"Infinity"/"-Infinity"."""
-    if isinstance(v, torch.Tensor):
+    torch = sys.modules.get("torch")  # never import torch just to clean a value
+    if torch is not None and isinstance(v, torch.Tensor):
         v = v.item() if v.numel() == 1 else v.tolist()
     elif hasattr(v, "item") and type(v).__module__ == "numpy":
         v = v.item()
@@ -179,9 +178,16 @@ def read_metrics(path: Path) -> list[dict]:
     return rows
 
 
+def _torch_version() -> str:
+    if "torch" in sys.modules:
+        return sys.modules["torch"].__version__
+    from importlib.metadata import version
+    return version("torch")
+
+
 def host_info() -> dict:
     return {"hostname": socket.gethostname(), "platform": platform.platform(),
-            "python": platform.python_version(), "torch": torch.__version__, "pid": os.getpid()}
+            "python": platform.python_version(), "torch": _torch_version(), "pid": os.getpid()}
 
 
 def pid_alive(pid: int) -> bool:
@@ -447,6 +453,7 @@ class Run:
             blob.setdefault("step", step)
             sp = self.checkpoint_dir / f"{stem}.state.pt"
             tmp = self.checkpoint_dir / f".{stem}.state.pt.tmp"
+            import torch
             torch.save(blob, tmp)
             _replace(tmp, sp)
             entry["state"] = f"checkpoints/{stem}.state.pt"
@@ -517,6 +524,22 @@ class Run:
     def code(self) -> bytes | None:
         return self.code_path.read_bytes() if self.code_path.is_file() else None
 
+    def probes(self) -> list[int]:
+        """Steps that have a feature-map snapshot in probes/ (training saves one per checkpoint)."""
+        d = self.dir / "probes"
+        return sorted(int(f.stem.split("-")[1]) for f in d.glob("step-*.json")) if d.is_dir() else []
+
+    def probe_at(self, step: int | None = None) -> dict:
+        steps = self.probes()
+        if not steps:
+            raise WorkbenchError(f"run {self.name} has no feature-map snapshots")
+        if step is None:
+            step = steps[-1]
+        if step not in steps:
+            raise WorkbenchError(f"run {self.name} has no snapshot at step {step} (have: "
+                                 f"{', '.join(map(str, steps))})")
+        return json.loads((self.dir / "probes" / f"step-{step:06d}.json").read_text(encoding="utf-8"))
+
     def checkpoint_at(self, step: int | None = None) -> dict:
         cps = self.checkpoints
         if not cps:
@@ -539,6 +562,7 @@ class Run:
         c = self.checkpoint_at(step)
         if not c.get("state"):
             return None
+        import torch
         return torch.load(self.dir / c["state"], map_location="cpu", weights_only=True)
 
 
@@ -716,8 +740,6 @@ class RunStore:
 
     def changes(self, a: dict, b: dict, con: sqlite3.Connection | None = None) -> dict:
         """Code changes from run a to run b (cached in the index by code hash)."""
-        from .codediff import code_changes
-
         ha, hb = a.get("code_hash"), b.get("code_hash")
         if not ha or not hb:
             return {"same": None, "layers": [], "summary": "no code snapshot", "lines": None, "diff": ""}
@@ -728,6 +750,8 @@ class RunStore:
             if row:
                 ch = json.loads(row["json"])
             else:
+                from .codediff import code_changes  # imports torch; only on a cache miss
+
                 ca = (self.root / a["name"] / "model.py").read_bytes()
                 cb = (self.root / b["name"] / "model.py").read_bytes()
                 ch = code_changes(_decode(ca), _decode(cb))

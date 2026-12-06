@@ -15,12 +15,12 @@ import libcst as cst
 import libcst.matchers as m
 from libcst.metadata import MetadataWrapper, PositionProvider
 
+from .errors import WorkbenchError  # noqa: F401  (re-exported)
+
 INPUT_COMMENT = re.compile(r"#\s*\w+\s*:\s*\[([\d\s,]+)\]")
 SHAPE_COMMENT = re.compile(r"^#(\s*)\[[\d\s,]*\](.*)$", re.S)
 
 
-class WorkbenchError(Exception):
-    """A problem the user can act on: unknown layer, bad value, unreadable file."""
 
 
 # --------------------------------------------------------------------------- names

@@ -16,9 +16,12 @@ import os
 import sys
 
 from . import probe_cli
-from .describe import describe
-from .edits import EditResult, insert_layer, remove_layer, rename_layer, set_arg
-from .source import WorkbenchError
+from typing import TYPE_CHECKING
+
+from .errors import WorkbenchError
+
+if TYPE_CHECKING:  # torch is imported lazily so `wb runs`/`wb stop`/`--help` start fast
+    from .edits import EditResult
 
 _COLOR = {"edit": "36", "ripple": "33", "shape": "90", "warning": "31"}
 
@@ -163,6 +166,9 @@ def main(argv=None) -> int:
             if not os.path.exists(args.file):
                 raise WorkbenchError(f"{args.file} not found (use -f to point at your model file)")
             code, bom = _read(args.file)
+        from .describe import describe
+        from .edits import insert_layer, remove_layer, rename_layer, set_arg
+
         opts = {"class_name": args.class_name, "input_shape": _parse_input(args.input),
                 "filename": args.file}
         if getattr(args, "handler", None):  # subcommands that live in their own module

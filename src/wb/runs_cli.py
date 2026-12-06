@@ -22,7 +22,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from .runs import RunStore, clean, number, restore, summarize
-from .source import WorkbenchError
+from .errors import WorkbenchError
 
 
 def register(sub, common: argparse.ArgumentParser) -> None:
@@ -53,6 +53,9 @@ def register(sub, common: argparse.ArgumentParser) -> None:
     t.add_argument("--device", help="default: cpu")
     t.add_argument("--threads", type=int, help="CPU threads for torch (default: 4)")
     t.add_argument("--name", help="run name (default: a new adjective-animal name)")
+    t.add_argument("--no-probe", dest="probe", action="store_false", default=None,
+                   help="don't save feature-map snapshots at checkpoints")
+    t.add_argument("--probe-channels", type=int, help="channels kept per tensor in snapshots (default: 8)")
     t.add_argument("--resume", metavar="RUN[@STEP]", help="continue from a run's checkpoint (default: its last)")
     t.set_defaults(func=_guard(cmd_train))
 

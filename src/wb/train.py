@@ -64,6 +64,8 @@ class TrainConfig:
     threads: int = 4
     class_name: str | None = None
     input_shape: list | None = None
+    probe: bool = True                  # save feature maps of one fixed val image at start + each checkpoint
+    probe_channels: int = 8             # channels kept per tensor in those snapshots
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "TrainConfig":
@@ -327,10 +329,45 @@ def train(code_or_path="model.py", config=None, callbacks=None, *, name: str | N
         model.train()
         return {"val/loss": tot_loss / max(n, 1), "val/acc": correct / max(n, 1)}
 
+    # Feature-map snapshots: one fixed validation image, run through the model at the start and at
+    # every checkpoint, so a dashboard can show the maps sharpening as training goes.
+    probe_x, probe_note, probe_failed = None, None, False
+    if cfg.probe:
+        want = 7 if train_ds.num_classes > 7 else 0
+        hits = (val_ds.y == want).nonzero()
+        i = int(hits[0]) if len(hits) else 0
+        probe_x = val_ds.x[i].clone()
+        label = int(val_ds.y[i])
+        probe_note = f"{cfg.dataset} val #{i} (label {val_ds.classes[label] if val_ds.classes else label})"
+
+    def save_probe(step: int) -> None:
+        nonlocal probe_failed
+        if probe_x is None or probe_failed:
+            return
+        try:
+            from .probe import probe as run_probe
+
+            weights = {k: v.detach().to("cpu") for k, v in model.state_dict().items()}
+            r = run_probe(code, class_name=parsed.class_name, input_shape=input_shape, filename=filename,
+                          weights=weights, sample=probe_x, sample_note=probe_note,
+                          max_channels=cfg.probe_channels)
+            r["step"] = step
+            r.pop("timings_ms", None)
+            out = run.dir / "probes" / f"step-{step:06d}.json"
+            out.parent.mkdir(exist_ok=True)
+            tmp = out.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(r, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, out)
+            emit({"event": "probe", "run": run.name, "step": step, "path": str(out)})
+        except Exception as e:  # never let a visualisation snapshot kill training
+            probe_failed = True
+            say(f"note: feature-map snapshots turned off ({type(e).__name__}: {e})")
+
     def save_checkpoint(step: int, epoch: float, extra_rows=None) -> dict:
         st = {"torch_rng": torch.get_rng_state(), "epoch": epoch, "config": config_out,
               "detector": {"ema": ema, "min_ema": min_ema, "first": first_loss}}
         entry = run.checkpoint(model, step, optimizer=optimizer, state=st, epoch=epoch)
+        save_probe(step)
         path_ = str(run.dir / entry["weights"])
         emit({"event": "checkpoint", "run": run.name, "step": step, "path": path_})
         ev = {"run": run, "model": model, "optimizer": optimizer, "step": step, "epoch": epoch,
@@ -346,6 +383,7 @@ def train(code_or_path="model.py", config=None, callbacks=None, *, name: str | N
     w_loss = w_correct = w_n = w_steps = 0
     last_val = None
     last_ckpt = None
+    save_probe(start_step)
     t_start = time.perf_counter()
     model.train()
     try:
