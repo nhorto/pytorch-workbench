@@ -7,7 +7,7 @@
 --
 -- Requests (same request/response shapes as transport.lua, all async, via curl + vim.system):
 --   inspect        unmodified buffer: GET /api/model (torch is already warm in the server);
---                  modified, or the server's code differs: POST /api/describe {code}
+--                  modified, different code or editor model options: POST /api/describe {code}
 --   inspect text   POST /api/describe {code, text = true}
 --   set/add/...    POST /api/edit {op, ..., dry_run = true, code = <buffer>}: the server never
 --                  writes the file; the plugin applies the result as hunks and the user saves.
@@ -17,6 +17,7 @@
 -- The token (if any) is passed in a header file in Neovim's private temp dir, not on argv.
 local M = {}
 
+local config = require("wb.config")
 local uv = vim.uv or vim.loop
 local is_win = vim.fn.has("win32") == 1
 
@@ -68,7 +69,7 @@ end
 
 -- curl ------------------------------------------------------------------------------------
 
-M.curl = "curl"
+M.curl = is_win and "curl.exe" or "curl"
 
 local function base_args(rec)
   local args = { M.curl, "-sS", "--noproxy", "*" }
@@ -439,7 +440,10 @@ end
 
 --- Send `req` to a live server. cb(res) with res.failed set if the server did not answer.
 function M.call(rec, req, cb)
+  local options = config.options
   local function post(path, body, text)
+    body.class_name = options.class or nil
+    body.input = options.input and tostring(options.input) or nil
     M.http(rec, "POST", path, body, function(res)
       if res.failed then
         return cb({ failed = res.failed })
@@ -451,7 +455,7 @@ function M.call(rec, req, cb)
     if req.json == false then
       return post("/api/describe", { code = req.code, text = true }, true)
     end
-    if req.modified == false then
+    if req.modified == false and not options.input and not options.class then
       return M.http(rec, "GET", "/api/model", nil, function(res)
         if res.failed then
           return cb({ failed = res.failed })

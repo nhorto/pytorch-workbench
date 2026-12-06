@@ -1,10 +1,12 @@
--- Headless tests for the wb plugin. Run with tests/run.sh (needs a working `wb`, see WB_CMD).
+-- Headless tests for the wb plugin. Run with tests/run.sh or tests/run.ps1.
 local M = {}
 
 local here = vim.fs.dirname(vim.fs.normalize(debug.getinfo(1, "S").source:sub(2)))
 local repo = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(here)))
 local fixture = repo .. "/tests/fixtures/model.py"
-local WB_CMD = vim.env.WB_CMD or "wb"
+local is_win = vim.fn.has("win32") == 1
+local WB_CMD = vim.env.WB_CMD or (is_win and "wb.exe" or "wb")
+local engine_timeout = is_win and 180000 or 60000
 
 local wb, apply, render, config
 local tests = {}
@@ -29,7 +31,7 @@ local function ok(cond, msg)
 end
 
 local function wait(cond, what, ms)
-  if not vim.wait(ms or 60000, cond, 20) then
+  if not vim.wait(ms or engine_timeout, cond, 20) then
     error("timed out waiting for " .. (what or "condition"), 2)
   end
 end
@@ -370,11 +372,13 @@ test("CLI errors become notifications, not crashes", function()
   eq(r.ok, false)
   ok(notified("could not start", vim.log.levels.ERROR), "missing executable")
 
-  config.options.cmd = { "sh", "-c", "echo 'Traceback: boom' >&2; exit 3", "sh" }
+  config.options.cmd = is_win
+    and { "cmd.exe", "/d", "/c", "echo", "Traceback:", "boom", "1>&2", "&", "exit", "/b", "3" }
+    or { "sh", "-c", "echo 'Traceback: boom' >&2; exit 3", "sh" }
   r = edit(buf, "remove", { "dropout" })
+  config.options.cmd = saved
   eq(r.ok, false)
   ok(notified("wb remove: Traceback: boom", vim.log.levels.ERROR), "non-JSON output")
-  config.options.cmd = saved
   eq(lines(buf), orig)
 end)
 
@@ -535,32 +539,40 @@ local function start_server(extra)
   end
   local start = vim.uv.hrtime()
   srv.proc = vim.system(argv, { text = true, stdout = keep, stderr = keep })
-  wait(function()
+  local started = vim.wait(math.max(120000, engine_timeout), function()
     return vim.uv.fs_stat(srv.json) ~= nil
-  end, "wb serve to write .wb/server.json (" .. table.concat(srv.log) .. ")", 120000)
+  end, 20)
+  ok(started, "timed out waiting for wb serve to write .wb/server.json\n" .. table.concat(srv.log))
   timings[#timings + 1] = ("wb serve start-up: %.0f ms"):format((vim.uv.hrtime() - start) / 1e6)
   srv.info = vim.json.decode(table.concat(vim.fn.readfile(srv.json), "\n"))
 end
 
 local function stop_server(signal)
   if srv.proc then
-    srv.proc:kill(signal or 15)
+    if is_win and srv.info then
+      -- wb.exe is a launcher on Windows. Stop the Python process that owns the server.
+      vim.uv.kill(srv.info.pid, signal or 15)
+    else
+      srv.proc:kill(signal or 15)
+    end
     srv.proc:wait(30000)
-    srv.proc = nil
+    srv.proc, srv.info = nil, nil
   end
 end
 
 --- A request from "the GUI": straight to the server with curl, not through the plugin.
 local function gui(method, path, body)
-  local args = { "curl", "-sS", "--noproxy", "*", "-X", method }
+  local args = { is_win and "curl.exe" or "curl", "-sS", "--noproxy", "*", "-X", method }
+  local opts = { text = true }
   if srv.info.token ~= vim.NIL and srv.info.token then
     vim.list_extend(args, { "-H", "X-WB-Token: " .. srv.info.token })
   end
   if body then
-    vim.list_extend(args, { "-H", "Content-Type: application/json", "--data-binary", vim.json.encode(body) })
+    vim.list_extend(args, { "-H", "Content-Type: application/json", "--data-binary", "@-" })
+    opts.stdin = vim.json.encode(body)
   end
   table.insert(args, srv.url .. path)
-  local out = vim.system(args, { text = true }):wait(60000)
+  local out = vim.system(args, opts):wait(60000)
   eq(out.code, 0, "curl " .. path .. ": " .. (out.stderr or ""))
   return vim.json.decode(out.stdout)
 end
@@ -742,11 +754,45 @@ test("server: unsaved changes are not clobbered; :Wb sync takes the server's cod
   vim.cmd("silent write")
 end)
 
+test("server: class and input shape overrides apply to inspect and edits in a CRLF buffer", function()
+  local buf, path = open_served()
+  vim.bo[buf].fileformat = "dos"
+  vim.cmd("silent write")
+  ok(table.concat(vim.fn.readfile(path, "b"), "\n"):find("\r\n", 1, true), "CRLF on disk")
+
+  config.options.class = "NoSuchModel"
+  local invalid = inspect(buf).error
+  local refused = edit(buf, "set", { "conv2.out_channels", "64" })
+  config.options.class = "Net"
+  config.options.input = "[1, 32, 32]"
+  local st = inspect(buf)
+  local via, shape = st.via, st.last and st.last.input_shape
+  local result = edit(buf, "set", { "conv2.out_channels", "64" })
+  config.options.class, config.options.input = nil, nil
+
+  ok(invalid and invalid:find("NoSuchModel", 1, true), "inspect uses the configured class")
+  eq(refused.ok, false, "edit uses the configured class")
+  eq(via, "server")
+  eq(shape, { 1, 32, 32 }, "configured shape overrides the saved description")
+  ok(result.ok, vim.inspect(result.data))
+  ok(lines(buf)[12]:find("64 * 7 * 7", 1, true), "edit ripples with the configured shape")
+  eq(vim.bo[buf].fileformat, "dos")
+  eq(read(path), read(fixture), "server preview leaves the file alone")
+  undo(buf)
+  vim.bo[buf].fileformat = "unix"
+  vim.cmd("silent write")
+end)
+
 test("server: killing wb serve falls back to the CLI", function()
   local buf, path = open_served()
   eq(wb.state(buf).via, "server")
   stop_server(15)
-  eq(vim.uv.fs_stat(srv.json), nil, "clean shutdown removes .wb/server.json")
+  if is_win then
+    -- libuv terminates Windows processes outright, so the server cannot remove this file.
+    ok(vim.uv.fs_stat(srv.json), "forced shutdown leaves .wb/server.json")
+  else
+    eq(vim.uv.fs_stat(srv.json), nil, "clean shutdown removes .wb/server.json")
+  end
   wait(function()
     local rec = server_rec(path)
     return not rec or rec.state == "dead"
@@ -762,13 +808,18 @@ test("server: killing wb serve falls back to the CLI", function()
     return msg ~= nil
   end)
   ok(msg:find("wb: using the CLI", 1, true), msg)
+  if is_win then
+    ok(vim.uv.fs_unlink(srv.json), "remove stale discovery file before the next server starts")
+  end
 end)
 
 test("server: with a token (header file); a stale server.json is ignored", function()
   start_server({}) -- with a token this time
   ok(type(srv.info.token) == "string" and #srv.info.token > 10, "token in server.json")
-  local perm = vim.uv.fs_stat(srv.json).mode % 512
-  eq(perm, tonumber("600", 8), "server.json is user-only")
+  if not is_win then
+    local perm = vim.uv.fs_stat(srv.json).mode % 512
+    eq(perm, tonumber("600", 8), "server.json is user-only")
+  end
   local buf = open_served()
   vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "# unsaved" })
   local st = inspect(buf) -- POST /api/describe needs the token

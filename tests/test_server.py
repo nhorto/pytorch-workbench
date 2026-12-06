@@ -372,6 +372,29 @@ def test_dry_run_edit_of_posted_code(client, model_file):
     assert model_file.read_bytes() == before
 
 
+def test_describe_and_edit_override_model_options(model_file):
+    code = MODEL + "\n\n" + MODEL[MODEL.index("class Net"):].replace("class Net", "class Other", 1)
+    model_file.write_bytes(code.encode("utf-8"))
+    app = create_app(model_file, no_token=True, class_name="Other", input_shape=(1, 28, 28))
+    with TestClient(app) as client:
+        cached = model(client)
+        assert cached["class"] == "Other" and cached["input_shape"] == [1, 28, 28]
+        options = {"class_name": "Net", "input": "[1, 32, 32]"}
+        response = client.post("/api/describe", json={"code": code, "text": True, **options})
+        assert response.is_success, response.text
+        desc = response.json()
+        assert desc["class"] == "Net" and desc["input_shape"] == [1, 32, 32]
+        assert desc["layers"][1]["out"] == [32, 14, 14]
+        assert desc["text"].startswith("Net ") and "input [1, 32, 32]" in desc["text"]
+
+        result = edit(client, code=code, dry_run=True, base_version=None, **options)
+        expected = set_arg(code, "conv2", "out_channels", "64", class_name="Net", input_shape=(1, 32, 32))
+        assert "64 * 7 * 7" in result["code"]
+        assert result["code"] == expected.new_code and not result["written"]
+        assert model(client) == cached
+        assert model_file.read_bytes() == code.encode("utf-8")
+
+
 def test_discovery_file(model_file, tmp_path):
     from wb import discovery
     from wb.server import make_server

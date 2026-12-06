@@ -119,14 +119,16 @@ Under the hood (`lua/wb/transport_server.lua`, all async through `vim.system` + 
 
 | request | server call |
 |---|---|
-| inspect, unmodified buffer | `GET /api/model` (falls back to describe if the file differs from the buffer) |
-| inspect, modified buffer | `POST /api/describe {code}`: describes the text, never touches the file |
+| inspect, unmodified buffer | `GET /api/model` when the file matches the buffer and the editor has no model overrides |
+| inspect with different text or model options | `POST /api/describe {code, class_name?, input_shape?}` |
 | `:Wb set/add/remove/rename` | `POST /api/edit {op, ..., dry_run: true, code: <buffer>}` |
 | live sync | `curl -N <url>/api/events` (Server-Sent Events), `model` messages |
 | `:Wb sync` | `GET /api/model` |
 
 The token goes in a header file in Neovim's private temp dir, not on curl's command line. The
 event stream is stopped when the buffer is wiped and on `VimLeavePre`.
+Configured `class` and `input` values apply to both descriptions and edits. The server accepts
+`input_shape` in CLI syntax such as `"1,28,28"`.
 
 ## Configuration
 
@@ -193,3 +195,17 @@ WB_CMD=/path/to/wb editors/nvim/tests/run.sh
 The server tests start a real `wb serve` on a temporary copy of `tests/fixtures/model.py`, so the
 engine needs the server extras (`uv pip install --python .venv/bin/python -e ".[server]"`) and
 `curl`. They print the inspect timings (CLI vs server).
+
+### Windows
+
+Use Neovim 0.10+ and `curl.exe` (included with current Windows 10 and 11 installations)
+for the server transport and its tests. With the engine and its server extras installed in
+`.venv`, run from the repository root in PowerShell:
+
+```powershell
+.\editors\nvim\tests\run.ps1
+```
+
+The runner looks for the official portable ZIP extracted under
+`$env:LOCALAPPDATA\nvim-portable`, then for `nvim.exe` on PATH. Pass `-Nvim` for a
+different executable and set `$env:WB_CMD` to override `.venv\Scripts\wb.exe`.

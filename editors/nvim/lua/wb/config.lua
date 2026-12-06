@@ -1,10 +1,11 @@
 -- Options for the wb plugin. See :help wb-config.
 local M = {}
+local executable = vim.fn.has("win32") == 1 and "wb.exe" or "wb"
 
 M.defaults = {
   -- How to run the engine. A list ({ "wb" }, { "/path/python", "-m", "wb.cli" }) or a string:
   -- a path to a python executable (gets "-m wb.cli" added) or to the `wb` script.
-  cmd = { "wb" },
+  cmd = { executable },
   -- Run `wb inspect` on BufEnter, BufWritePost and (debounced) while typing.
   auto = true,
   debounce_ms = 300,
@@ -44,7 +45,7 @@ function M.command()
     end
     return { c }
   end
-  return vim.deepcopy(c or { "wb" })
+  return vim.deepcopy(c or M.defaults.cmd)
 end
 
 return M

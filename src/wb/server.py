@@ -105,21 +105,25 @@ class ModelSession:
         snapshot = self.history.observe()
         return {**self.describe(snapshot), "code": snapshot.code, "version": snapshot.version}
 
-    def with_input(self, override) -> dict:
-        """The options with a request's `input` (wb.inputs syntax) in place of the server's --input."""
-        if override is None:
-            return self.options
-        normalize(override, "input")  # a malformed override is the client's error (422)
-        return {**self.options, "input_shape": override}
+    def with_input(self, override, class_name=None) -> dict:
+        """The options with a request's `input` (wb.inputs syntax) and `class_name` in place of
+        the server's --input and --class."""
+        options = self.options
+        if override is not None:
+            normalize(override, "input")  # a malformed override is the client's error (422)
+            options = {**options, "input_shape": override}
+        if class_name is not None:
+            options = {**options, "class_name": class_name}
+        return options
 
-    def describe_code(self, code: str, text: bool = False, input=None):
+    def describe_code(self, code: str, text: bool = False, input=None, class_name=None):
         """describe() of arbitrary code (an unsaved editor buffer). Never touches the file."""
         from .cli import _format_describe
 
         code = code.removeprefix("﻿")
-        options = self.with_input(input)
+        options = self.with_input(input, class_name)
         current = self.history.observe()
-        if code == current.code and input is None:
+        if code == current.code and options == self.options:
             result = self.describe(current)
         else:
             try:
@@ -140,7 +144,7 @@ class ModelSession:
         base_version = payload.pop("base_version")
         dry_run = payload.pop("dry_run")
         op = payload.pop("op")
-        options = self.with_input(payload.pop("input", None))
+        options = self.with_input(payload.pop("input", None), payload.pop("class_name", None))
         if op == "set":
             payload["value"] = _expression(payload["value"])
         elif op == "add":
@@ -533,12 +537,14 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
         code: str
         text: bool = False
         input: InputOverride = None
+        class_name: str | None = None
 
     class EditBody(BaseModel):
         base_version: str | None = None
         dry_run: bool = False
         code: str | None = None
         input: InputOverride = None
+        class_name: str | None = None
 
     class SetBody(EditBody):
         op: Literal["set"]
@@ -579,7 +585,7 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
 
     @app.post("/api/describe", dependencies=protected)
     async def describe_code(body: DescribeBody):
-        return await work(session.describe_code, body.code, body.text, body.input)
+        return await work(session.describe_code, body.code, body.text, body.input, body.class_name)
 
     @app.post("/api/edit", dependencies=protected)
     async def edit(body: Edit):
