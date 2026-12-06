@@ -184,10 +184,12 @@ def _probe_data(run: Run) -> dict | None:
         return None
     layers: dict[tuple[str, int], dict] = {}
     predictions, kernels = [], []
-    image, note = None, ""
+    image, note, budget = None, "", None
     for index, step in enumerate(steps):
         snapshot = run.probe_at(step)
         tensors = snapshot["tensors"]
+        if snapshot.get("budget") and budget is None:  # maps shrunk or hidden to fit the size budget
+            budget = snapshot["budget"]["max_bytes"]
         info = snapshot.get("input") or {}
         if image is None:
             image = _map_data(tensors.get(info.get("tensor"), {}))
@@ -216,7 +218,7 @@ def _probe_data(run: Run) -> dict | None:
                                     "channels": kernel["channels_shown"], "inputs": kernel["in_channels_shown"]})
                     break
     return {"steps": steps, "image": image, "note": note, "layers": list(layers.values()), "kernels": kernels,
-            "predictions": predictions}
+            "predictions": predictions, "budget": budget}
 
 
 def _feature_maps(probe: dict | None) -> str:
@@ -226,6 +228,10 @@ def _feature_maps(probe: dict | None) -> str:
     predictions = [(step, *(top + [None] * (3 - len(top)))) for step, top in zip(steps, probe["predictions"])]
     caption = probe["note"] or ("Fixed probe input" if probe["image"] else "No spatial input was recorded.")
     disabled = " disabled" if len(steps) == 1 else ""
+    trimmed = ""
+    if probe.get("budget"):
+        trimmed = (f'\n<p class="subtle probe-subhead">Some maps were shrunk or hidden to keep each snapshot '
+                   f'under {probe["budget"]:,} bytes (training setting probe_max_bytes).</p>')
     if probe["layers"]:
         maps = """
 <h3 class="probe-subhead">Current feature maps</h3>
@@ -249,7 +255,7 @@ def _feature_maps(probe: dict | None) -> str:
     <p id="active-predictions" aria-live="polite"></p>
   </div>
 </div>
-{maps}
+{trimmed}{maps}
 <details><summary>Top 3 predictions by step</summary>
   {_table(("Step", "First", "Second", "Third"), predictions, "predictions")}
 </details>

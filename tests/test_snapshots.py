@@ -6,6 +6,8 @@ import pytest
 
 from wb.cli import main
 from wb.probe import decode
+from wb.report import build_report
+from wb.runs import RunStore
 from wb.train import train
 
 FIX = Path(__file__).parent / "fixtures"
@@ -57,3 +59,26 @@ def test_probe_command_uses_run_checkpoint_and_snapshot(project, capsys):
     assert main(["probe", "--run", run.name, "--current-code", "--json"]) == 0
     r2 = json.loads(capsys.readouterr().out)
     assert r2["weights"]["mismatched"]  # 48-channel code vs 32-channel checkpoint, reported not fatal
+
+
+def test_snapshot_size_budget_and_report(project, capsys):
+    assert main(["train", "--dataset", "fake", "--max-steps", "4", "--batch-size", "16", "--checkpoint-every", "4",
+                 "--eval-every", "4", "--eval-size", "64", "--threads", "2", "--name", "tight",
+                 "--probe-max-bytes", "20k", "--json"]) == 0
+    capsys.readouterr()
+    store = RunStore(project / "runs")
+    run = store.get("tight")
+    assert run.config["probe_max_bytes"] == 20_000
+    snap = run.probe_at()
+    assert len(json.dumps(snap, separators=(",", ":"))) <= 20_000
+    b = snap["budget"]
+    assert b["max_bytes"] == 20_000 and not b["over"] and b["dropped"]
+    assert snap["input"]["dataset"] == "fake" and snap["input"]["split"] == "val"
+    dropped = [td for td in snap["tensors"].values() if td.get("dropped")]
+    assert dropped and all("data" not in td and td["stats"]["count"] for td in dropped)
+    page = build_report(run, store)
+    assert "Some maps were shrunk or hidden to keep each snapshot under 20,000 bytes" in page
+    assert 'id="snapshot-slider"' in page
+    # the default budget (1 MB per snapshot) leaves a small model alone
+    plain = train(project / "model.py", {**FAST, "max_steps": 4}, verbose=False)
+    assert "budget" not in plain.probe_at() and "Some maps were shrunk" not in build_report(plain, store)

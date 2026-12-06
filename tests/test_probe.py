@@ -1,3 +1,4 @@
+import copy
 import importlib.util
 import json
 from pathlib import Path
@@ -7,8 +8,10 @@ import pytest
 import torch
 
 from wb.cli import main
-from wb.probe import (decode, digit_image, encode_tensor, even_indices, make_input, probe, quantize,
-                      stats)
+from wb.data import sample as data_sample
+from wb.probe import (DEFAULT_MAX_BYTES, decode, digit_image, encode_tensor, even_indices, fit_budget,
+                      load_sample, make_input, probe, quantize, report_size, stats)
+from wb.probe_cli import parse_bytes
 from wb.probe_html import to_html
 
 FIX = Path(__file__).parent / "fixtures"
@@ -343,3 +346,238 @@ def test_cli_bad_weights_path(tmp_path, capsys):
     f.write_text(MODEL, encoding="utf-8")
     assert main(["probe", "-f", str(f), "--weights", str(tmp_path / "nope.safetensors"), "--json"]) == 2
     assert "not found" in json.loads(capsys.readouterr().out)["error"]
+
+
+# --------------------------------------------------------------------------- size budget
+
+
+def deep_model(layers=60, channels=16, size=32) -> str:
+    """A deliberately deep plain CNN: `layers` convs, each followed by a ReLU on its own line."""
+    out = ["import torch.nn as nn", "import torch.nn.functional as F", "", "", "class Deep(nn.Module):",
+           "    def __init__(self):", "        super().__init__()",
+           f"        self.c0 = nn.Conv2d(1, {channels}, 3, padding=1)"]
+    out += [f"        self.c{i} = nn.Conv2d({channels}, {channels}, 3, padding=1)" for i in range(1, layers)]
+    out += [f"        self.fc = nn.Linear({channels}, 10)", "",
+            f"    def forward(self, x):  # x: [1, {size}, {size}]"]
+    out += [f"        x = F.relu(self.c{i}(x))" for i in range(layers)]
+    out += ["        x = x.mean((2, 3))", "        return self.fc(x)", ""]
+    return "\n".join(out)
+
+
+DEEP = deep_model()
+
+
+def compact(r) -> int:
+    return len(json.dumps(r, separators=(",", ":")))
+
+
+@pytest.fixture(scope="module")
+def deep_unbudgeted():
+    r = probe(DEEP, filename="deep.py", max_bytes=None)
+    assert r["error"] is None and "budget" not in r
+    return r
+
+
+def check_report(r):
+    """Every tensor keeps its stats; kept values match what the tensor says is shown."""
+    for tid, td in r["tensors"].items():
+        assert td["stats"]["count"] == int(np.prod(td["shape"])), tid
+        if td.get("dropped"):
+            assert "data" not in td and "channels_shown" not in td and td["notes"] == []
+            assert decode(td) is None
+        elif "data" in td and td["kind"] in ("maps", "rows"):
+            assert decode(td).shape[0] == len(td["channels_shown"])
+    assert to_html(r).count("<div class='card'>") > 3
+
+
+def test_small_models_unchanged_by_the_budget():
+    for code, name in ((MODEL, "model.py"), (SEQ, "seqnet.py"), (RGB, "rgbnet.py")):
+        r = run(code, name)
+        assert "budget" not in r and "budget" not in r["timings_ms"]
+        assert strip_timings(r) == strip_timings(run(code, name, max_bytes=None))  # byte for byte
+        assert strip_timings(r) == strip_timings(run(code, name, max_bytes=report_size(r) + 256))
+
+
+def test_deep_model_fits_the_default_budget(deep_unbudgeted):
+    before = compact(deep_unbudgeted)
+    assert before > DEFAULT_MAX_BYTES  # ~2.9 MB without a budget
+    r = probe(DEEP, filename="deep.py")
+    after = compact(r)
+    assert after <= DEFAULT_MAX_BYTES
+    b = r["budget"]
+    assert b["max_bytes"] == DEFAULT_MAX_BYTES and b["used_bytes"] <= after and not b["over"]
+    assert b["applied"][0] == "at most 8 channels per tensor" and b["dropped"] == []
+    assert {"cap": "max_channels", "from": 16, "to": 8} in b["shrunk"] and r["caps"]["max_channels"] == 8
+    conv = r["tensors"][next(s for s in r["steps"] if s.get("path") == "c5")["outputs"][0]]
+    assert conv["channels_shown"] == list(range(0, 16, 2)) and conv["notes"] == ["showing 8 of 16 channels"]
+    assert decode(conv).shape == (8, 32, 32)
+    assert {"tensor": conv["id"], "where": "c5 (Conv2d)", "notes": ["showing 8 of 16 channels"]} in r["capped"]
+    k = next(p for p in r["params"] if p["path"] == "c5")["params"]["weight"]["kernels"]
+    assert k["data"]["shape"] == [8, 8, 3, 3] and k["notes"] == ["showing 8 of 16 filters",
+                                                                 "showing 8 of 16 input channels"]
+    # the input keeps its own caps; the same report and budget always give the same result
+    assert r["tensors"][r["input"]["tensor"]] == deep_unbudgeted["tensors"][r["input"]["tensor"]]
+    redo = copy.deepcopy(deep_unbudgeted)
+    assert fit_budget(redo, DEFAULT_MAX_BYTES) is True
+    assert strip_timings(redo) == strip_timings(r)
+    assert fit_budget(redo, DEFAULT_MAX_BYTES) is False  # fits now: nothing more to do
+    check_report(r)
+
+
+def test_tighter_budgets_drop_line_values_then_thin_layer_outputs(deep_unbudgeted):
+    steps = deep_unbudgeted["steps"]
+    convs = [s["outputs"][0] for s in steps if s["kind"] == "module" and s["path"] != "fc"]
+    lines = {tid for s in steps if s["kind"] == "line" for tid in s["values"].values()}
+    lines -= set(convs) | {deep_unbudgeted["output"]}
+    assert len(convs) == 60 and len(lines) == 61  # 60 ReLUs and the mean
+    for max_bytes in (1_000_000, 150_000):
+        r = copy.deepcopy(deep_unbudgeted)
+        assert fit_budget(r, max_bytes)
+        assert compact(r) <= max_bytes
+        b = r["budget"]
+        assert "forward-line values: stats only" in b["applied"] and not b["over"]
+        assert lines <= {d["tensor"] for d in b["dropped"]}
+        assert all(d["where"].startswith("line ") for d in b["dropped"] if d["why"] == "line value")
+        assert r["tensors"][r["output"]].get("data")  # the model output keeps its values
+        check_report(r)
+    # 150 kB: 4 channels at 16 px, no kernels, and only every 2nd conv output keeps its maps
+    r = copy.deepcopy(deep_unbudgeted)
+    fit_budget(r, 150_000)
+    assert r["caps"] == {"max_channels": 4, "max_hw": 16, "max_vector": 256}
+    assert r["budget"]["applied"][-2:] == ["conv kernels dropped", "values for every 2nd layer output only"]
+    assert not any("kernels" in p["params"].get("weight", {}) for p in r["params"])
+    kept = [tid for tid in convs if "data" in r["tensors"][tid]]
+    assert kept == convs[::2] and decode(r["tensors"][kept[0]]).shape == (4, 16, 16)
+    assert "maps average-pooled from 32×32 to 16×16" in r["tensors"][kept[0]]["notes"]
+
+
+def test_impossible_budget_keeps_stats_and_says_so(deep_unbudgeted):
+    r = copy.deepcopy(deep_unbudgeted)
+    fit_budget(r, 10_000)
+    b = r["budget"]
+    assert b["over"] and b["used_bytes"] > 10_000
+    assert b["applied"][-3:] == ["values for every 32nd layer output only", "layer outputs: stats only",
+                                 "input and output: stats only"]
+    assert not any("data" in td for td in r["tensors"].values())
+    assert {d["why"] for d in b["dropped"]} == {"line value", "kernels", "layer output", "input or output"}
+    check_report(r)
+    page = to_html(r)
+    assert "size budget" in page and "values hidden to save space" in page and "still over budget" in page
+
+
+def test_cli_max_bytes(tmp_path, capsys):
+    f = tmp_path / "model.py"
+    f.write_text(MODEL, encoding="utf-8")
+    assert main(["probe", "-f", str(f), "--json", "--max-bytes", "30k"]) == 0
+    out = capsys.readouterr().out.strip()
+    d = json.loads(out)
+    assert len(out) <= 30_000 and d["budget"]["max_bytes"] == 30_000
+    assert main(["probe", "-f", str(f), "--max-bytes", "30k", "--html", str(tmp_path / "p.html")]) == 0
+    text = capsys.readouterr().out
+    assert "size budget" in text and "stats only" in text
+    assert "values hidden to save space" in (tmp_path / "p.html").read_text(encoding="utf-8")
+    assert main(["probe", "-f", str(f), "--json", "--max-bytes", "0"]) == 0
+    assert "budget" not in json.loads(capsys.readouterr().out)
+
+
+def test_parse_bytes():
+    assert [parse_bytes(s) for s in ("2000000", "500k", "2M", "1.5MB", "0")] == [2_000_000, 500_000,
+                                                                                2_000_000, 1_500_000, 0]
+    import argparse
+
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_bytes("lots")
+
+
+def test_decode_without_data():
+    assert decode(None) is None
+    t = encode_tensor(torch.randn(4, 8, 8))
+    assert decode(t).shape == (4, 8, 8) and np.array_equal(decode(t), decode(t["data"]))
+    assert decode(encode_tensor(torch.randn(2, 3, 4, 5))) is None
+
+
+# --------------------------------------------------------------------------- dataset samples
+
+
+def test_load_sample_fake():
+    x, notes, info = load_sample("fake:val:5", (1, 28, 28))
+    want = data_sample("fake", 5, "val", input_shape=[1, 28, 28], seed=1)
+    assert torch.equal(x, want.x)
+    assert info == {"dataset": "fake", "split": "val", "index": 5, "label": want.label,
+                    "class_name": want.class_name, "normalize": "none"}
+    assert notes == [f"fake val #5 (label {want.class_name})"]
+    x2, _, info2 = load_sample("fake:3", (3, 16, 16))  # default split: test; any input shape
+    assert x2.shape == (3, 16, 16) and info2["split"] == "test" and info2["index"] == 3
+    for bad, msg in (("imagenet:1", "unknown dataset"), ("fake:x", "whole number"),
+                     ("fake:dev:1", "split"), ("fake:test:100000", "out of range"), ("a:b:c:d", "look like")):
+        with pytest.raises(Exception, match=msg):
+            load_sample(bad, (1, 28, 28))
+
+
+def two_input_model(layers=20) -> str:
+    """Token ids first, then an image: the image (the first float input) is the main input."""
+    out = ["import torch", "import torch.nn as nn", "import torch.nn.functional as F", "", "",
+           "class TwoIn(nn.Module):", "    def __init__(self):", "        super().__init__()",
+           "        self.emb = nn.Embedding(10, 8)", "        self.c0 = nn.Conv2d(1, 16, 3, padding=1)"]
+    out += [f"        self.c{i} = nn.Conv2d(16, 16, 3, padding=1)" for i in range(1, layers)]
+    out += ["        self.fc = nn.Linear(16 + 8, 10)", "",
+            "    def forward(self, ids, img):  # ids: [4] long, img: [1, 28, 28]",
+            "        x = img"]
+    out += [f"        x = F.relu(self.c{i}(x))" for i in range(layers)]
+    out += ["        t = self.emb(ids).mean(1)", "        return self.fc(torch.cat([x.mean((2, 3)), t], 1))", ""]
+    return "\n".join(out)
+
+
+def test_multi_input_model_with_a_dataset_sample_under_a_small_budget():
+    code = two_input_model()
+    full = probe(code, filename="two.py", sample="fake:val:2", max_bytes=None)
+    assert full["error"] is None and compact(full) > 500_000
+    r = probe(code, filename="two.py", sample="fake:val:2", max_bytes=100_000)
+    assert r["error"] is None and compact(r) <= 100_000
+    ids, img = r["inputs"]
+    assert (ids["name"], ids["source"]) == ("ids", "tokens")
+    # the spec goes to the first float input, loaded in that input's shape
+    want = data_sample("fake", 2, "val", input_shape=[1, 28, 28], seed=1)
+    assert (img["name"], img["source"], img["dataset"], img["index"]) == ("img", "sample", "fake", 2)
+    assert r["input"]["dataset"] == "fake" and r["input"]["tensor"] == img["tensor"]
+    got = decode(r["tensors"][img["tensor"]])
+    assert np.abs(got - want.x.numpy()).max() <= float(want.x.max() - want.x.min()) / 255 + 1e-6
+    # the budget applies; every input keeps its values and its own caps
+    b = r["budget"]
+    assert not b["over"] and "forward-line values: stats only" in b["applied"] and b["dropped"]
+    for i in (ids, img):
+        assert r["tensors"][i["tensor"]] == full["tensors"][i["tensor"]]
+        assert i["tensor"] not in {d["tensor"] for d in b["dropped"]}
+    check_report(r)
+    # a tiny budget drops the inputs' values last, keeping their stats
+    tiny = copy.deepcopy(full)
+    fit_budget(tiny, 5_000)
+    assert tiny["budget"]["over"]
+    assert {ids["tensor"], img["tensor"]} <= {d["tensor"] for d in tiny["budget"]["dropped"]
+                                              if d["why"] == "input or output"}
+
+
+def test_probe_on_a_dataset_sample():
+    r = run(sample="fake:val:5")
+    inp = r["input"]
+    want = data_sample("fake", 5, "val", input_shape=[1, 28, 28], seed=1)
+    assert inp["source"] == "sample" and inp["dataset"] == "fake" and inp["split"] == "val"
+    assert inp["index"] == 5 and inp["label"] == want.label and inp["normalize"] == "none"
+    assert inp["notes"] == [f"fake val #5 (label {want.class_name})"]
+    got = decode(r["tensors"][inp["tensor"]])
+    assert np.abs(got - want.x.numpy()).max() <= float(want.x.max() - want.x.min()) / 255 + 1e-6
+    assert "fake val #5" in to_html(r)
+
+
+def test_cli_sample(tmp_path, capsys):
+    f = tmp_path / "model.py"
+    f.write_text(MODEL, encoding="utf-8")
+    assert main(["probe", "-f", str(f), "--sample", "fake:2", "--json"]) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d["input"]["dataset"] == "fake" and d["input"]["index"] == 2 and d["input"]["split"] == "test"
+    assert main(["probe", "-f", str(f), "--sample", "fake:test:2"]) == 0
+    assert "fake test #2" in capsys.readouterr().out
+    assert main(["probe", "-f", str(f), "--sample", "nope:1", "--json"]) == 2
+    assert "unknown dataset" in json.loads(capsys.readouterr().out)["error"]
+    with pytest.raises(SystemExit):
+        main(["probe", "-f", str(f), "--sample", "fake:2", "--digit", "3"])

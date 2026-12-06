@@ -232,7 +232,7 @@ class ModelSession:
             self.history.observe()
         return {**result, "version": self.history.current.version if code else None}
 
-    def probe(self, digit, weights, max_channels, input=None):
+    def probe(self, digit, weights, max_channels, input=None, sample=None, max_bytes=None):
         from .probe import probe
 
         options = self.with_input(input)
@@ -241,7 +241,9 @@ class ModelSession:
             run, step = self.find_run(weights)
             path = run.dir / run.checkpoint_at(step)["weights"]
         snapshot = self.history.observe()
-        return probe(snapshot.code, digit=digit, weights=path, max_channels=max_channels, **options)
+        budget = {} if max_bytes is None else {"max_bytes": max_bytes}
+        return probe(snapshot.code, digit=digit, weights=path, max_channels=max_channels,
+                     sample=sample or None, **budget, **options)
 
     def train_command(self, config):
         settings = {key: self.options[key] for key in ("class_name",) if self.options.get(key)}
@@ -628,8 +630,9 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
 
     @app.get("/api/probe")
     async def probe(digit: Annotated[int, Query(ge=0, le=9)] = 7, weights: str | None = None,
-                    max_channels: Annotated[int, Query(ge=1)] = 16, input: str | None = None):
-        return await work(session.probe, digit, weights, max_channels, input)
+                    max_channels: Annotated[int, Query(ge=1)] = 16, input: str | None = None,
+                    sample: str | None = None, max_bytes: Annotated[int | None, Query(ge=0)] = None):
+        return await work(session.probe, digit, weights, max_channels, input, sample, max_bytes)
 
     @asynccontextmanager
     async def subscription():

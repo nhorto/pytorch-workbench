@@ -13,15 +13,20 @@ Everything comes back as one JSON-able dict, small enough to send to a front end
 - each kept map is quantized to uint8 with its own min/max (so values can be recovered
   with `decode`), packed and base64-encoded;
 - every tensor also gets health stats over all its values (mean, std, min, max,
-  fraction exactly zero, NaN/inf counts).
+  fraction exactly zero, NaN/inf counts);
+- the whole report has a size budget (`max_bytes`, default 2 MB of JSON): a deep model
+  that goes over it gets fewer channels and smaller maps, then some values kept as
+  stats only, and a "budget" block saying so (see fit_budget). Under it, nothing changes.
 
 The probe input is a synthetic hand-drawn digit (default "7"), an image or .npy file,
-or any tensor (`sample=`, e.g. a real dataset sample from a training run).
+a dataset example (`sample="mnist:123"`) or any tensor (`sample=`, e.g. the fixed
+validation image of a training run).
 Like trace.py, this executes the model file: only use it on code you trust.
 """
 from __future__ import annotations
 
 import base64
+import json
 import math
 import os
 import time
@@ -38,6 +43,8 @@ from .source import Parsed, WorkbenchError
 from .trace import assigned_names, build_model, call_args, error_info, resolve_inputs
 
 FORMAT = "wb.probe/1"
+DEFAULT_MAX_BYTES = 2_000_000  # whole report as compact JSON; see fit_budget
+FAKE_SEED = 1  # `fake` samples use the trainer's default seed, so they match its data
 MNIST_MEAN, MNIST_STD = 0.1307, 0.3081
 IMAGENET_MEAN, IMAGENET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff")
@@ -112,8 +119,16 @@ def quantize(x: torch.Tensor | np.ndarray) -> dict:
             "b64": base64.b64encode(q.tobytes()).decode("ascii")}
 
 
-def decode(data: dict) -> np.ndarray:
-    """The float32 values back from a `quantize` dict (within (max - min) / 510)."""
+def decode(data: dict | None) -> np.ndarray | None:
+    """The float32 values back from a `quantize` dict (within (max - min) / 510).
+
+    Also takes a whole encoded tensor (uses its "data"). None when there are no values:
+    a stats-only tensor, e.g. one dropped by the size budget.
+    """
+    if data is not None and "b64" not in data:
+        data = data.get("data")
+    if data is None:
+        return None
     shape = data["shape"]
     q = np.frombuffer(base64.b64decode(data["b64"]), dtype=np.uint8).astype(np.float64)
     q = q.reshape(len(data["min"]), -1)
@@ -127,6 +142,45 @@ def _fit(h: int, w: int, cap: int) -> tuple[int, int]:
     return max(1, round(h * s)), max(1, round(w * s))
 
 
+def _plan(shape, max_channels: int, max_hw: int, max_vector: int):
+    """What the caps keep of a tensor of this shape (batch dim removed).
+
+    Returns (channels kept or None, target size or None, notes): the size is a length for
+    vectors and rows, (h, w) for maps, None when the values fit as they are.
+    """
+    keep, size, notes = None, None, []
+    if len(shape) == 1:
+        n = shape[0]
+        if n > max_vector:
+            size = max_vector
+            notes.append(f"vector average-pooled from {n} to {max_vector} values")
+    elif len(shape) in (2, 3):
+        c = shape[0]
+        keep = even_indices(c, max_channels)
+        if len(keep) < c:
+            notes.append(f"showing {len(keep)} of {c} channels")
+        if len(shape) == 3:
+            h, w = shape[1:]
+            if max(h, w) > max_hw and h * w:
+                size = _fit(h, w, max_hw)
+                notes.append(f"maps average-pooled from {h}×{w} to {size[0]}×{size[1]}")
+        elif shape[1] > max_vector:
+            size = max_vector
+            notes.append(f"rows average-pooled from {shape[1]} to {max_vector} values")
+    return keep, size, notes
+
+
+def _pool(x: torch.Tensor, size) -> torch.Tensor:
+    """Average-pool the last dim (vector [N], rows [C, N]) or last two (maps [C, H, W]) to `size`."""
+    if size is None:
+        return x
+    if x.dim() == 1:
+        return F.adaptive_avg_pool1d(x[None, None], size)[0, 0]
+    if x.dim() == 2:
+        return F.adaptive_avg_pool1d(x[None], size)[0]
+    return F.adaptive_avg_pool2d(x[None], size)[0]
+
+
 def encode_tensor(t: torch.Tensor, max_channels: int = 16, max_hw: int = 64,
                   max_vector: int = 4096) -> dict:
     """One activation (batch dim already removed) as stats plus capped, quantized data.
@@ -136,42 +190,25 @@ def encode_tensor(t: torch.Tensor, max_channels: int = 16, max_hw: int = 64,
     kind "vector" [N]      : kept in full up to max_vector, else average-pooled
     kind "scalar" []       : the value
     kind "other"           : stats only
+
+    A tensor can also have no "data" at all (empty, or dropped by the probe's size budget:
+    then it has "dropped": true); its stats are always there.
     """
     t = t.detach()
     out: dict = {"shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", ""),
                  "stats": stats(t)}
-    notes: list[str] = []
     x = (t.abs() if t.is_complex() else t).float().cpu()
+    keep, size, notes = _plan(t.shape, max_channels, max_hw, max_vector)
     if t.dim() == 0:
         out["kind"] = "scalar"
         out["value"] = _g6(x.item())
     elif t.dim() == 1:
         out["kind"] = "vector"
-        n = t.shape[0]
-        if n > max_vector:
-            x = F.adaptive_avg_pool1d(x[None, None], max_vector)[0, 0]
-            notes.append(f"vector average-pooled from {n} to {max_vector} values")
-        out["data"] = quantize(x)
+        out["data"] = quantize(_pool(x, size))
     elif t.dim() in (2, 3):
-        c = t.shape[0]
-        keep = even_indices(c, max_channels)
-        x = x[keep]
-        out["channels_total"], out["channels_shown"] = c, keep
-        if len(keep) < c:
-            notes.append(f"showing {len(keep)} of {c} channels")
-        if t.dim() == 3:
-            out["kind"] = "maps"
-            h, w = t.shape[1:]
-            if max(h, w) > max_hw and h * w:
-                hw = _fit(h, w, max_hw)
-                x = F.adaptive_avg_pool2d(x[None], hw)[0]
-                notes.append(f"maps average-pooled from {h}×{w} to {hw[0]}×{hw[1]}")
-        else:
-            out["kind"] = "rows"
-            n = t.shape[1]
-            if n > max_vector:
-                x = F.adaptive_avg_pool1d(x[None], max_vector)[0]
-                notes.append(f"rows average-pooled from {n} to {max_vector} values")
+        out["channels_total"], out["channels_shown"] = t.shape[0], keep
+        out["kind"] = "maps" if t.dim() == 3 else "rows"
+        x = _pool(x[keep], size)
         if x.numel():
             out["data"] = quantize(x)
     else:
@@ -179,6 +216,15 @@ def encode_tensor(t: torch.Tensor, max_channels: int = 16, max_hw: int = 64,
         notes.append(f"{t.dim()}-D tensor: stats only, values not encoded")
     out["notes"] = notes
     return out
+
+
+def _kernel_notes(o: int, i: int, keep_o: list, keep_i: list) -> list[str]:
+    notes = []
+    if len(keep_o) < o:
+        notes.append(f"showing {len(keep_o)} of {o} filters")
+    if len(keep_i) < i:
+        notes.append(f"showing {len(keep_i)} of {i} input channels")
+    return notes
 
 
 def encode_kernels(w: torch.Tensor, max_channels: int = 16) -> dict:
@@ -189,14 +235,10 @@ def encode_kernels(w: torch.Tensor, max_channels: int = 16) -> dict:
     o, i = w.shape[:2]
     keep_o, keep_i = even_indices(o, max_channels), even_indices(i, max_channels)
     k = w.detach().float().cpu()[keep_o][:, keep_i]
-    notes = []
-    if len(keep_o) < o:
-        notes.append(f"showing {len(keep_o)} of {o} filters")
-    if len(keep_i) < i:
-        notes.append(f"showing {len(keep_i)} of {i} input channels")
     return {"channels_total": o, "channels_shown": keep_o,
             "in_channels_total": i, "in_channels_shown": keep_i,
-            "kernel_size": list(w.shape[2:]), "data": quantize(k), "notes": notes}
+            "kernel_size": list(w.shape[2:]), "data": quantize(k),
+            "notes": _kernel_notes(o, i, keep_o, keep_i)}
 
 
 # --------------------------------------------------------------------------- digits
@@ -336,12 +378,13 @@ def _load_image(path: str, chw: tuple[int, int, int]) -> tuple[np.ndarray, list[
 
 
 def make_input(shape, *, digit: int | None = None, image: str | os.PathLike | None = None,
-               sample: torch.Tensor | np.ndarray | None = None, sample_note: str | None = None,
-               seed: int = 0, normalize="auto", dtype=torch.float32,
+               sample: torch.Tensor | np.ndarray | None = None, sample_note: str | list[str] | None = None,
+               sample_info: dict | None = None, seed: int = 0, normalize="auto", dtype=torch.float32,
                high: int = 2) -> tuple[torch.Tensor, dict]:
     """The probe input with a batch dim of 1, and a dict saying where it came from.
 
-    Precedence: `sample` (a model-ready tensor, e.g. a real dataset sample; used as is),
+    Precedence: `sample` (a model-ready tensor, e.g. a real dataset sample; used as is;
+    `sample_info` such as {"dataset", "split", "index", "label"} goes into the dict),
     then `image` (.png/.jpg/... resized to fit, or a model-ready .npy), then a synthetic
     `digit` (default 7) for image-shaped inputs, else Gaussian noise from `seed`.
     An integer `dtype` (token ids) gets seeded random integers in [0, high) instead, and a
@@ -362,9 +405,9 @@ def make_input(shape, *, digit: int | None = None, image: str | os.PathLike | No
 
     if sample is not None:
         x = model_ready(sample, "the sample")
-        info.update(source="sample", normalize="as given")
+        info.update({"source": "sample", "normalize": "as given", **(sample_info or {})})
         if sample_note:
-            info["notes"].append(sample_note)
+            info["notes"] += [sample_note] if isinstance(sample_note, str) else list(sample_note)
         return x[None], info
 
     if image is None and dtype == torch.bool:
@@ -428,6 +471,47 @@ def make_input(shape, *, digit: int | None = None, image: str | os.PathLike | No
     return torch.randn((1, *shape), generator=g).to(dtype), info
 
 
+def load_sample(spec: str, input_shape) -> tuple[torch.Tensor, list[str], dict]:
+    """A real dataset example from "NAME[:SPLIT]:INDEX", e.g. "mnist:123" or "fake:val:3".
+
+    NAME is a data.py dataset (mnist, fashion-mnist, fake), SPLIT defaults to "test" and
+    INDEX to 0. Returns the model-ready tensor (normalized like the trainer's data), notes
+    and the `input` fields that say where it came from.
+    """
+    from .data import NAMES, SPLITS, _STATS, sample
+
+    parts = [s.strip() for s in str(spec).split(":")]
+    name, split, index = parts[0].lower(), "test", "0"
+    if len(parts) == 2:
+        index = parts[1]
+    elif len(parts) == 3:
+        split, index = parts[1].lower(), parts[2]
+    elif len(parts) > 3:
+        raise WorkbenchError(f"--sample should look like mnist:123 or mnist:test:123 (got {spec!r})")
+    if name not in NAMES:
+        raise WorkbenchError(f"unknown dataset {name!r} in --sample (have: {', '.join(NAMES)})")
+    if split not in SPLITS:
+        raise WorkbenchError(f"split should be one of {', '.join(SPLITS)} (got {split!r})")
+    try:
+        i = int(index)
+    except ValueError:
+        raise WorkbenchError(f"the sample index should be a whole number (got {index!r})") from None
+    shape = [int(d) for d in input_shape]
+    opts = {"input_shape": shape, "seed": FAKE_SEED} if name == "fake" else {}
+    s = sample(name, i, split, **opts)
+    x, notes = s.x, [f"{s.dataset} {s.split} #{s.index} (label {s.class_name})"]
+    if list(x.shape) != shape:
+        if x.numel() != int(np.prod(shape)):
+            raise WorkbenchError(f"{name} examples are {list(x.shape)} but the model takes {shape}")
+        notes.append(f"reshaped from {list(x.shape)} to {shape}")
+        x = x.reshape(shape)
+    mean, std = _STATS.get(name, (None, None))
+    info = {"dataset": s.dataset, "split": s.split, "index": s.index, "label": s.label,
+            "class_name": s.class_name,
+            "normalize": f"mean {mean}, std {std}" if mean is not None else "none"}
+    return x, notes, info
+
+
 # --------------------------------------------------------------------------- weights
 
 
@@ -478,17 +562,22 @@ def load_weights(model: nn.Module, weights) -> dict:
 
 def probe(code: str, *, class_name: str | None = None, input_shape=None, filename: str = "model.py",
           weights=None, seed: int = 0, digit: int | None = None, image=None,
-          sample: torch.Tensor | np.ndarray | None = None, sample_note: str | None = None,
+          sample: torch.Tensor | np.ndarray | str | None = None,
+          sample_note: str | list[str] | None = None, sample_info: dict | None = None,
           normalize="auto", max_channels: int = 16, max_hw: int = 64,
-          max_vector: int = 4096) -> dict:
+          max_vector: int = 4096, max_bytes: int | None = DEFAULT_MAX_BYTES) -> dict:
     """Run the model in `code` on one probe input and return activations as JSON-able data.
 
     weights: None (random init, seeded), a .safetensors/.pt path, or a state_dict.
-    Input: `sample` (model-ready tensor, e.g. a dataset sample), else `image` (path),
-    else synthetic `digit` (default 7; noise for non-image inputs). See make_input.
-    With several forward() inputs these go to the first float one (`sample` may also be a dict
-    of tensors by input name); the others get noise, token ids or a bool mask, and the report
-    lists every one under "inputs" ("input" stays the main one's).
+    Input: `sample` (model-ready tensor, e.g. a dataset sample, or a dataset spec such as
+    "mnist:123", see load_sample), else `image` (path), else synthetic `digit` (default 7;
+    noise for non-image inputs). See make_input.
+    With several forward() inputs these go to the first float one (a dataset spec is loaded
+    in that input's shape; `sample` may also be a dict of tensors by input name); the others
+    get noise, token ids or a bool mask, and the report lists every one under "inputs"
+    ("input" stays the main one's).
+    max_bytes: size budget for the whole report as compact JSON (None or 0: no budget).
+    Over it, the report is shrunk step by step; see fit_budget.
     """
     clock = time.perf_counter
     t_start = clock()
@@ -501,6 +590,14 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
     p = Parsed(code, class_name)
     inputs = resolve_inputs(p, input_shape)
     shape = inputs[0].shape if inputs else ()
+    # The digit, image or sample goes to the first float input (the first input if none is float).
+    main = next((i for i in inputs if i.dtype.is_floating_point), inputs[0] if inputs else None)
+    if isinstance(sample, str):  # a dataset spec such as "mnist:123", in the main input's shape
+        if main is None:
+            raise WorkbenchError("forward() takes no input to feed the sample to")
+        sample, notes, info = load_sample(sample, main.shape)
+        sample_note = notes + ([sample_note] if isinstance(sample_note, str) else list(sample_note or []))
+        sample_info = {**info, **(sample_info or {})}
     names, codes = {}, {}
     for st in p.forward_lines():
         line = p.line(st)
@@ -582,9 +679,8 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
 
     pdtype = next((q.dtype for q in model.parameters() if q.is_floating_point()), torch.float32)
     vocab = [m.num_embeddings for m in model.modules() if isinstance(m, (nn.Embedding, nn.EmbeddingBag))]
-    # The digit, image or sample goes to the first float input (the first input if none is float);
-    # a dict `sample` gives inputs by name. The other inputs get noise, token ids or a mask.
-    main = next((i for i in inputs if i.dtype.is_floating_point), inputs[0] if inputs else None)
+    # The main input gets the digit, image or sample; a dict `sample` gives inputs by name.
+    # The other inputs get noise, token ids or a mask.
     made: dict[str, tuple[torch.Tensor, dict]] = {}
     for k, inp in enumerate(inputs):
         # float inputs follow the weights' dtype; token ids stay below the smallest vocabulary
@@ -596,6 +692,7 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
             s = sample if mine else None
         made[inp.name] = make_input(inp.shape, digit=digit if mine else None, image=image if mine else None,
                                     sample=s, sample_note=sample_note if s is not None else None,
+                                    sample_info=sample_info if mine and not isinstance(sample, Mapping) else None,
                                     seed=seed + k, normalize=normalize, dtype=dtype, high=min(vocab or [2]))
     if isinstance(sample, Mapping):
         unknown = set(sample) - set(made)
@@ -681,16 +778,206 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
     for step in steps:
         for tid in _step_tensors(step):
             label.setdefault(tid, step_label(step))
-    for tid, td in tensors.items():
-        if td["notes"]:
-            res["capped"].append({"tensor": tid, "where": label.get(tid, tid), "notes": td["notes"]})
-    for entry in res["params"]:
-        k = entry["params"]["weight"].get("kernels") if "weight" in entry["params"] else None
-        if k and k["notes"]:
-            res["capped"].append({"tensor": None, "where": f"{entry['path']} kernels", "notes": k["notes"]})
-    lap("params", t)
+    res["capped"] = _capped(res, label)
+    t = lap("params", t)
+    if max_bytes and fit_budget(res, max_bytes, label):
+        lap("budget", t)
     timings["total"] = round((clock() - t_start) * 1000, 2)
     return res
+
+
+def _capped(res: dict, label: dict) -> list[dict]:
+    capped = []
+    for tid, td in res["tensors"].items():
+        if td["notes"]:
+            capped.append({"tensor": tid, "where": label.get(tid, tid), "notes": td["notes"]})
+    for entry in res["params"]:
+        k = _kernels(entry)
+        if k and k["notes"]:
+            capped.append({"tensor": None, "where": f"{entry['path']} kernels", "notes": k["notes"]})
+    return capped
+
+
+def _kernels(entry: dict) -> dict | None:
+    return entry["params"]["weight"].get("kernels") if "weight" in entry["params"] else None
+
+
+# --------------------------------------------------------------------------- size budget
+
+TIMINGS_RESERVE = 256  # bytes kept free for timings_ms, which the measured size leaves out
+
+
+def report_size(res: dict) -> int:
+    """Bytes of a report as compact ASCII JSON (as `wb probe --json` prints it), without timings_ms."""
+    return len(json.dumps({k: v for k, v in res.items() if k != "timings_ms"}, separators=(",", ":")))
+
+
+def _reencode(td: dict, caps: dict) -> bool:
+    """Shrink one encoded tensor's stored values to tighter caps. True if anything changed.
+
+    Works from the stored (already capped, uint8) values: keeps an evenly spaced subset of
+    the shown channels and average-pools the rest down, then quantizes again. The notes are
+    rewritten as if the tensor had been encoded with these caps in the first place.
+    """
+    data = td.get("data")
+    if data is None or td["kind"] not in ("maps", "rows", "vector"):
+        return False
+    keep, size, notes = _plan(td["shape"], **caps)
+    v, shown = None, td.get("channels_shown")
+    if keep is not None and len(keep) < len(shown):
+        pos = even_indices(len(shown), len(keep))
+        v, shown = decode(data)[pos], [shown[i] for i in pos]
+    have = data["shape"][1:] if td["kind"] != "vector" else data["shape"]
+    want = list(size) if isinstance(size, tuple) else [size]
+    if size is not None and want != have:
+        v = _pool(torch.from_numpy(decode(data) if v is None else v), size).numpy()
+    if v is None:
+        return False
+    td["data"] = quantize(v)
+    if "channels_shown" in td:
+        td["channels_shown"] = shown
+    td["notes"] = notes
+    return True
+
+
+def _shrink_kernels(k: dict, max_channels: int) -> bool:
+    so, si = k["channels_shown"], k["in_channels_shown"]
+    po, pi = even_indices(len(so), max_channels), even_indices(len(si), max_channels)
+    if len(po) == len(so) and len(pi) == len(si):
+        return False
+    k["data"] = quantize(decode(k["data"])[po][:, pi])
+    k["channels_shown"], k["in_channels_shown"] = [so[i] for i in po], [si[i] for i in pi]
+    k["notes"] = _kernel_notes(k["channels_total"], k["in_channels_total"],
+                               k["channels_shown"], k["in_channels_shown"])
+    return True
+
+
+def _nth(n: int) -> str:
+    """2 -> "2nd", 4 -> "4th", 32 -> "32nd"."""
+    end = "th" if n % 100 in (11, 12, 13) else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{end}"
+
+
+def fit_budget(res: dict, max_bytes: int, label: dict | None = None) -> bool:
+    """Shrink a probe report in place until it fits in `max_bytes`. False if it already fit.
+
+    The size is `report_size` (compact JSON) plus TIMINGS_RESERVE. While the report is too
+    big, these steps are taken in order, each only if still needed:
+
+    1. at most 8 channels per tensor (and per conv kernel);
+    2. maps to at most 32 px, vectors and rows to at most 1024 values;
+    3. values seen only on forward() lines (not a layer's output) become stats-only;
+    4. at most 4 channels, maps to 16 px, vectors to 256 values;
+    5. conv kernels dropped (what each layer sees matters more than its weights);
+    6. values for every 2nd layer output only, then every 4th, 8th, ..., then none;
+    7. the inputs' and the output's values dropped too (the report may still be over).
+
+    Caps only ever tighten (a cap already below a step's value stays). The probe inputs (all
+    of them, for a multi-input model) and the model output keep their original caps and
+    values until the last step. Every tensor keeps
+    its health stats (over all its values) and its shape. Shrinking works on the stored
+    values (no second forward pass), and the same report and budget give the same result.
+
+    Adds res["budget"] = {max_bytes, used_bytes, over, applied (the steps taken, in words),
+    shrunk ([{cap, from, to}]), dropped ([{tensor, where, why}])}. A dropped tensor has no
+    "data" (nor "channels_shown"), gets "dropped": true and no cap notes; res["caps"] and the
+    remaining tensors' notes and res["capped"] describe what is left.
+    """
+    limit = max_bytes - TIMINGS_RESERVE
+    if report_size(res) <= limit:
+        return False
+    tensors = res["tensors"]
+    if label is None:
+        label = {}
+        for step in res["steps"]:
+            for tid in _step_tensors(step):
+                label.setdefault(tid, step_label(step))
+    given = [i.get("tensor") for i in res.get("inputs") or [res.get("input") or {}]]
+    ends = list(dict.fromkeys(tid for tid in [*given, *_flat(res.get("output"))] if tid in tensors))
+    outs = list(dict.fromkeys(tid for step in res["steps"] if step["kind"] == "module"
+                              for tid in step["outputs"] if tid in tensors and tid not in ends))
+    taken = set(ends) | set(outs)
+    lines = [tid for tid in tensors if tid not in taken]
+    requested = dict(res["caps"])
+    budget = res["budget"] = {"max_bytes": max_bytes, "used_bytes": 0, "over": False,
+                              "applied": [], "shrunk": [], "dropped": []}
+
+    def shrink(**tighter) -> bool:
+        caps = res["caps"]
+        old = dict(caps)
+        caps.update({k: min(caps[k], v) for k, v in tighter.items()})
+        changed = 0
+        if caps != old:
+            for tid, td in tensors.items():
+                if tid not in ends:
+                    changed += _reencode(td, caps)
+            for entry in res["params"]:
+                k = _kernels(entry)
+                if k:
+                    changed += _shrink_kernels(k, caps["max_channels"])
+        if not changed:  # no tensor is affected by these caps: leave them as they were
+            caps.update(old)
+            return False
+        budget["shrunk"] = [{"cap": k, "from": requested[k], "to": caps[k]}
+                            for k in requested if caps[k] != requested[k]]
+        return True
+
+    def drop(tids, why) -> bool:
+        n = 0
+        for tid in tids:
+            td = tensors[tid]
+            if "data" in td:
+                del td["data"]
+                td.pop("channels_shown", None)
+                td["notes"] = []
+                td["dropped"] = True
+                budget["dropped"].append({"tensor": tid, "where": label.get(tid, tid), "why": why})
+                n += 1
+        return n > 0
+
+    def drop_kernels() -> bool:
+        n = 0
+        for entry in res["params"]:
+            if _kernels(entry):
+                del entry["params"]["weight"]["kernels"]
+                budget["dropped"].append({"tensor": None, "where": f"{entry['path']} kernels",
+                                          "why": "kernels"})
+                n += 1
+        return n > 0
+
+    def thin(every: int) -> bool:
+        return drop([tid for i, tid in enumerate(outs) if i % every], "layer output")
+
+    steps = [
+        ("at most 8 channels per tensor", lambda: shrink(max_channels=8)),
+        ("maps ≤ 32 px, vectors ≤ 1024 values", lambda: shrink(max_hw=32, max_vector=1024)),
+        ("forward-line values: stats only", lambda: drop(lines, "line value")),
+        ("at most 4 channels, maps ≤ 16 px, vectors ≤ 256 values",
+         lambda: shrink(max_channels=4, max_hw=16, max_vector=256)),
+        ("conv kernels dropped", drop_kernels),
+    ]
+    every = 2
+    while every < len(outs):
+        steps.append((f"values for every {_nth(every)} layer output only", partial(thin, every)))
+        every *= 2
+    steps += [("layer outputs: stats only", lambda: drop(outs, "layer output")),
+              ("input and output: stats only", lambda: drop(ends, "input or output"))]
+
+    def measure() -> int:
+        res["capped"] = _capped(res, label)
+        budget["used_bytes"] = report_size(res)
+        budget["used_bytes"] = report_size(res)  # now counting its own digits
+        return budget["used_bytes"]
+
+    for text, step in steps:
+        if step():
+            budget["applied"].append(text)
+            if measure() <= limit:
+                break
+    else:
+        budget["over"] = True
+        measure()
+    return True
 
 
 def _flat(v) -> list[str]:
