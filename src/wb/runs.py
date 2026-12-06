@@ -86,7 +86,7 @@ def new_name(taken=(), seed=None) -> str:
 
 
 def now_iso() -> str:
-    return _dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
+    return _dt.datetime.now().astimezone().isoformat(timespec="microseconds")  # µs: runs made in the same ms still sort by creation
 
 
 def parse_iso(s: str | None) -> float | None:
