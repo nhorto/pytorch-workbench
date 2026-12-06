@@ -610,14 +610,7 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
     return app
 
 
-def register(subparsers, common_parent):
-    parser = subparsers.add_parser("serve", parents=[common_parent], help="serve the workbench API")
-    parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
-    parser.add_argument("--port", default=8765, type=int)
-    parser.add_argument("--open", action="store_true", help="open the front end in a browser")
-    parser.add_argument("--static", metavar="DIR", help="serve a front end from this folder")
-    parser.add_argument("--no-token", action="store_true", help="allow writes and live access without a token")
-    parser.set_defaults(func=serve)
+from .server_cli import register  # noqa: E402,F401  (kept for importers of wb.server)
 
 
 def serve(args):
