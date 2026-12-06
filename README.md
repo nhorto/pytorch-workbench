@@ -1,5 +1,9 @@
 # pytorch-workbench (`wb`)
 
+> **Status: early, engine only.** The engine, command line, local server and Neovim plugin work
+> and are tested on Windows, Linux and Windows on ARM. The visual front end (the 3D feature-map
+> view and the training dashboard) is not built yet. Expect breaking changes.
+
 Your `model.py`, made visible. The `.py` file is the source of truth: the workbench reads it
 (layers, shapes, line numbers) and makes small, exact edits to it. Any front end (3D stage,
 layer list, Neovim, notebook) sits on top of this engine.
@@ -9,11 +13,25 @@ debug page exercises the API, and the Neovim plugin (`editors/nvim`) uses it whe
 
 ## Try it
 
-```
-python -m venv .venv
-.venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cpu
-.venv\Scripts\pip install -e ".[dev]"
+Python 3.10+ and PyTorch (the CPU build is enough).
 
+```sh
+git clone https://github.com/nhorto/pytorch-workbench
+cd pytorch-workbench
+python -m venv .venv
+
+# Windows
+.venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cpu
+.venv\Scripts\pip install -e ".[dev,probe,server]"
+
+# macOS / Linux
+.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/pip install -e ".[dev,probe,server]"
+```
+
+Then, with the virtual environment active:
+
+```
 wb inspect -f tests/fixtures/model.py
 wb set conv2.out_channels 64 -f tests/fixtures/model.py --dry-run
 wb add BatchNorm2d --after conv1 --dry-run
@@ -64,7 +82,12 @@ health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). 
 | `src/wb/graph.py` | the dataflow graph (`describe()["graph"]`): nodes, edges, skip connections, groups, layout hints |
 | `src/wb/probe.py` | real forward pass on a probe input: capped, quantized activations + kernels |
 | `src/wb/probe_html.py`, `probe_cli.py` | the static HTML check page and the `wb probe` command |
+| `src/wb/data.py`, `train.py` | datasets (MNIST, Fashion-MNIST, offline fake data) and the trainer |
+| `src/wb/runs.py`, `runs_cli.py`, `codediff.py` | run history: folders, index, compare, restore, `wb.init/log/finish` |
+| `src/wb/report.py` | the standalone HTML run report (`wb report`) |
+| `src/wb/server.py`, `history.py`, `discovery.py` | the local server, undo/redo history, `.wb/server.json` |
 | `src/wb/cli.py` | the `wb` command |
+| `editors/nvim/` | the Neovim plugin (`:Wb`), see its README |
 
 ## Conventions the engine understands
 
@@ -185,8 +208,10 @@ alive and that `GET /api/model` answers with the same `file`; otherwise it is st
 ## Tests
 
 ```
-.venv\Scripts\python -m pip install -e ".[dev,probe,server]"
-.venv\Scripts\python -m pytest -q
+python -m pytest -q                      # with the venv active and ".[dev,probe,server]" installed
+editors/nvim/tests/run.sh                # Neovim plugin, headless (needs nvim 0.10+)
 ```
 
-License: Apache-2.0.
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).
