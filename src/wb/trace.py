@@ -258,7 +258,8 @@ def build_model(parsed: Parsed, filename: str, rec, ret, device: str | None = No
     folder on sys.path (so sibling imports work). Exceptions from the user's code propagate.
     """
     filename = os.path.abspath(filename)
-    instrumented = parsed.module.visit(_Instrument(parsed)).code
+    # only definitions run: top-level training loops, plots, downloads etc. are blanked out
+    instrumented = parsed.runnable(parsed.module.visit(_Instrument(parsed)).code)
     ns = {"__name__": "__wb_model__", "__file__": filename, "__wb_rec__": rec, "__wb_ret__": ret}
     folder = os.path.dirname(filename)
     sys.path.insert(0, folder)

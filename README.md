@@ -74,8 +74,12 @@ health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). 
   `INPUT_SHAPE = (1, 28, 28)`, or `--input 1,28,28`. The batch dimension is not included.
 - Inputs that aren't float (token ids for `nn.Embedding`) name their dtype after the shape,
   `# x: [16] long`, or with a module-level `INPUT_DTYPE = "long"`.
-- Running `inspect` or an edit executes the model file (like `python model.py` would, but with
-  `__name__` not set to `"__main__"`). Only use it on code you trust.
+- Only **definitions** in the model file are run: imports, classes, functions, plain constants
+  and any assignment the model uses. Other top-level code (a training loop, plots, `model = Net()`,
+  dataset downloads, notebook cells, `if __name__ == "__main__":`) is skipped, so a percent-format
+  notebook works as a model file and clicking around never starts training. `wb inspect --json`
+  lists what was skipped under `"skipped"`. Classes and functions still run user code, so only
+  use the workbench on code you trust.
 
 ## Training and run history
 

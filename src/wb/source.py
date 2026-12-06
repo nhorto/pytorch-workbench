@@ -349,3 +349,131 @@ class Parsed:
 
     def forward_lines(self) -> list[cst.SimpleStatementLine]:
         return list(simple_statements(self.forward.body)) if self.forward is not None else []
+
+    # -- what gets executed
+
+    def skipped(self) -> list[dict]:
+        """Top-level statements that are NOT run when the workbench builds the model.
+
+        Building a model only needs definitions: imports, classes, functions, and the
+        assignments they use. Everything else at the top level (a training loop, plotting,
+        `model = Net()`, a dataset download, notebook cells) is skipped, so clicking around
+        in the GUI never starts a training run by accident. `if __name__ == "__main__":`
+        blocks are skipped too. Returns [{"line", "end_line", "code"}], first line of each.
+        """
+        if hasattr(self, "_skipped"):
+            return self._skipped
+        body = list(self.module.body)
+        keep = [_definition_like(st) for st in body]
+        # Assignments that call something run only if a kept definition needs their name.
+        needed: set[str] = set()
+        for st, k in zip(body, keep):
+            if k is True:
+                needed |= _names_used(st)
+        changed = True
+        while changed:
+            changed = False
+            for i, st in enumerate(body):
+                if keep[i] == "if-needed" and _names_assigned(st) & needed:
+                    keep[i] = True
+                    needed |= _names_used(st)
+                    changed = True
+        out = []
+        for st, k in zip(body, keep):
+            if k is not True:
+                start, end = self.pos[st].start.line, self.pos[st].end.line
+                if self.pos[st].end.column == 0 and end > start:
+                    end -= 1
+                out.append({"line": start, "end_line": end, "code": self.lines[start - 1].strip()})
+        self._skipped = out
+        return out
+
+    def runnable(self, text: str | None = None) -> str:
+        """`text` (default: the code; may be an instrumented copy with the same lines) with the
+        skipped top-level statements blanked out. Line numbers stay the same."""
+        text = self.code if text is None else text
+        drop = set()
+        for s in self.skipped():
+            drop.update(range(s["line"], s["end_line"] + 1))
+        if not drop:
+            return text
+        lines = text.splitlines(keepends=True)
+        for n in drop:
+            if n <= len(lines):
+                ln = lines[n - 1]
+                lines[n - 1] = ln[len(ln.rstrip("\r\n")):]  # keep only the line ending
+        return "".join(lines)
+
+
+_KEEP_ALWAYS = {"INPUT_SHAPE", "INPUT_DTYPE", "__all__"}
+
+
+def _definition_like(st) -> bool | str:
+    """True: always run. "if-needed": an assignment that calls something. False: skip."""
+    if isinstance(st, (cst.ClassDef, cst.FunctionDef)):
+        return True
+    if isinstance(st, cst.If):
+        test = st.test
+        if (isinstance(test, cst.Comparison) and isinstance(test.left, cst.Name)
+                and test.left.value == "__name__"):
+            return False  # if __name__ == "__main__":
+        return _all_definitions(st)
+    if isinstance(st, cst.Try):
+        return _all_definitions(st)  # try: import x / except ImportError: x = None
+    if isinstance(st, cst.SimpleStatementLine):
+        verdicts = [_small_kind(s) for s in st.body]
+        if all(v is True for v in verdicts):
+            return True
+        if all(v in (True, "if-needed") for v in verdicts):
+            return "if-needed"
+        return False
+    return False  # for / while / with / match at the top level
+
+
+def _small_kind(s) -> bool | str:
+    if isinstance(s, (cst.Import, cst.ImportFrom, cst.Pass)):
+        return True
+    if isinstance(s, cst.Expr):  # a docstring is fine; a call is not
+        return isinstance(s.value, (cst.SimpleString, cst.ConcatenatedString))
+    if isinstance(s, (cst.Assign, cst.AnnAssign, cst.AugAssign)):
+        value = s.value
+        if value is None:
+            return True
+        targets = _names_assigned_small(s)
+        if targets & _KEEP_ALWAYS:
+            return True
+        return "if-needed" if m.findall(value, m.Call() | m.Await() | m.Lambda()) else True
+    return False
+
+
+def _all_definitions(st) -> bool:
+    for child in _child_blocks(st):
+        for inner in child.body:
+            k = _definition_like(inner)
+            if k is False:
+                return False
+    return True
+
+
+def _names_assigned_small(s) -> set[str]:
+    targets = []
+    if isinstance(s, cst.Assign):
+        targets = [t.target for t in s.targets]
+    elif isinstance(s, (cst.AnnAssign, cst.AugAssign)):
+        targets = [s.target]
+    out = set()
+    for t in targets:
+        out |= {n.value for n in m.findall(t, m.Name())}
+    return out
+
+
+def _names_assigned(st) -> set[str]:
+    out = set()
+    if isinstance(st, cst.SimpleStatementLine):
+        for s in st.body:
+            out |= _names_assigned_small(s)
+    return out
+
+
+def _names_used(st) -> set[str]:
+    return {n.value for n in m.findall(st, m.Name())}

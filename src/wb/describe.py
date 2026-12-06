@@ -86,6 +86,7 @@ def describe(code: str, class_name: str | None = None, input_shape=None,
         "layers": layers,
         "forward": forward,
         "mismatches": mismatches,
+        "skipped": p.skipped(),  # top-level code that is not run when building the model
         "error": error and {"line": error["line"], "message": error["message"]},
         "graph": graph,
     }

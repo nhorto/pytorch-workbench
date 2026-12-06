@@ -114,6 +114,7 @@ def build_model(code: str, class_name: str, filename: str) -> torch.nn.Module:
     folder = os.path.dirname(filename)
     sys.path.insert(0, folder)
     try:
+        code = Parsed(code, class_name).runnable()  # definitions only, like trace.build_model
         exec(compile(code, filename, "exec"), ns)
         return ns[class_name]()
     except Exception as e:
