@@ -4,7 +4,7 @@ Your `model.py`, made visible. The `.py` file is the source of truth: the workbe
 (layers, shapes, line numbers) and makes small, exact edits to it. Any front end (3D stage,
 layer list, Neovim, notebook) sits on top of this engine.
 
-Status: **step 1 of the backend** (read and edit model code). No UI yet.
+The local server exposes the engine over JSON and a WebSocket. A built-in debug page exercises the API.
 
 ## Try it
 
@@ -114,9 +114,56 @@ In Python: `wb.train(path, {"dataset": "fake", "max_steps": 50}, callbacks={"on_
 `wb.RunStore("runs").list()`, `wb.get_dataset("mnist", "val")`, `wb.sample("mnist", 7)`.
 MNIST is downloaded once to `~/.cache/wb/datasets` (or `$WB_CACHE`).
 
+## Local server
+
+```sh
+python -m pip install -e ".[server]"
+wb serve -f tests/fixtures/model.py --open
+```
+
+The default address is `http://127.0.0.1:8765/`. Use `--static DIR` to serve a frontend
+directory, or put a `frontend/` directory beside `src/` in a source checkout. Otherwise the
+server serves the built-in debug page.
+
+Every POST and the WebSocket require the startup token in the `X-WB-Token` header or the
+`token` query parameter. The debug page uses it automatically. For integrations on a trusted
+local machine you can disable the check with `--no-token`. The server executes the model file.
+
+| Method and path | Request and response |
+|---|---|
+| `GET /api/model` | Model description plus full `code`, absolute `file`, and `version` |
+| `POST /api/edit` | `{op, base_version, dry_run?, ...args}` → edit result with `version` and `written` |
+| `POST /api/code` | `{code, base_version}` → `{version, written}` |
+| `GET /api/history` | Chronological array of `{id, time, source, summary, before, after}` |
+| `POST /api/undo`, `/api/redo`, `/api/revert/{id}` | Optional `{base_version}` → `{version, entry}` |
+| `GET /api/runs` | `{runs_dir, runs}` with the same rows as `wb runs --json` |
+| `GET /api/runs/{name}` | `{run, metrics}` |
+| `GET /api/runs/{a}/compare/{b}` | Run summaries, config and code diffs, and metrics as in `wb compare --json` |
+| `POST /api/train` | Trainer settings such as `{"dataset":"fake","max_steps":20}` → `{run}` on start |
+| `POST /api/runs/{name}/stop` | Writes the run's STOP file and returns `{run, stop_requested}` |
+| `POST /api/runs/{name}/restore` | `{step?, code, weights, base_version?}` → restore result with `version` for code restores |
+| `GET /api/probe` | Optional `digit`, `weights=RUN@STEP` and `max_channels` query parameters → probe report |
+
+Edit arguments are `{path, param, value}` for `set`, `{after, type_name, args?, name?}` for
+`add`, `{path}` for `remove`, and `{path, new_name}` for `rename`. String values are Python
+expressions. A dry run returns the proposed code and keeps the current version. Versions are
+SHA-256 hashes of the file's bytes, including any BOM and line endings. Stale writes return
+HTTP 409 with `{error, version}`.
+
+History and snapshots are stored in `.wb/` beside the model. An external save starts a new
+undo/redo sequence. Revert can explicitly restore any recorded version and adds its own history
+entry.
+
+`WS /api/live` sends `hello` with the current model response, then debounced `model` messages
+with `version`, the model description, `code`, `changed_lines` and `source`. Other messages
+carry `history` entries, `metrics` batches (`run`, `rows`), and `run` status changes
+(`run`, `status`). A client can send an HTTP edit body with `"type":"edit"` and receives an
+`edit_result` or an `error` with `status`.
+
 ## Tests
 
 ```
+.venv\Scripts\python -m pip install -e ".[dev,probe,server]"
 .venv\Scripts\python -m pytest -q
 ```
 
