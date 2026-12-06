@@ -199,7 +199,7 @@ function M.apply(buf, code)
   return ranges
 end
 
---- Run an edit command (set/add/remove/rename) on the buffer text and apply the result.
+--- Run an edit command (set/add/remove/rename/move) on the buffer text and apply the result.
 --- cb(ok, result) is called when done (tests use it).
 function M.edit(buf, cmd, args, cb)
   buf = bufnr(buf)
@@ -481,13 +481,14 @@ end
 
 -- :Wb ------------------------------------------------------------------------------------
 
-M.subcommands = { "set", "add", "remove", "rename", "layer", "inspect", "refresh", "toggle", "server", "sync" }
+M.subcommands = { "set", "add", "remove", "rename", "move", "layer", "inspect", "refresh", "toggle", "server", "sync" }
 
 local usage = {
   set = ":Wb set conv2.out_channels 64",
   add = ":Wb add BatchNorm2d --after conv1 [--name bn1] [--arg k=v]",
   remove = ":Wb remove dropout",
   rename = ":Wb rename fc1 head",
+  move = ":Wb move dropout --after fc1",
 }
 
 function M.command(fargs)
@@ -517,8 +518,8 @@ function M.command(fargs)
       return notify("usage: " .. usage.set, vim.log.levels.WARN)
     end
     return M.edit(buf, "set", { rest[1], table.concat(vim.list_slice(rest, 2), " ") })
-  elseif sub == "add" or sub == "remove" or sub == "rename" then
-    local need = ({ add = 1, remove = 1, rename = 2 })[sub]
+  elseif sub == "add" or sub == "remove" or sub == "rename" or sub == "move" then
+    local need = ({ add = 1, remove = 1, rename = 2, move = 3 })[sub]
     if #rest < need then
       return notify("usage: " .. usage[sub], vim.log.levels.WARN)
     end

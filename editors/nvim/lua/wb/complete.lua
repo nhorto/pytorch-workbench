@@ -113,6 +113,11 @@ function M.complete(arglead, cmdline, pos)
       return filter(paths(false), arglead)
     end
     return {}
+  elseif sub == "move" then
+    if n == 3 or prev == "--after" then
+      return filter(paths(false), arglead)
+    end
+    return filter({ "--after" }, arglead)
   elseif sub == "add" then
     if n == 3 then
       local types, seen = {}, {}

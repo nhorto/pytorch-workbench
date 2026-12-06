@@ -2,7 +2,7 @@
 --
 -- Everything else in the plugin builds a request and gets a response back:
 --
---   request  = { cmd  = "inspect" | "set" | "add" | "remove" | "rename",
+--   request  = { cmd  = "inspect" | "set" | "add" | "remove" | "rename" | "move",
 --                args = { ... },        -- the command's own arguments, e.g. { "conv2.out_channels", "64" }
 --                code = "<buffer text>",
 --                file = "/abs/path/model.py",

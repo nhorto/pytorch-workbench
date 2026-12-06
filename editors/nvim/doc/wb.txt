@@ -84,6 +84,12 @@ What is drawn:
 :Wb rename {layer} {new}                                         *:Wb-rename*
                         Rename `self.{layer}` everywhere in the class.
 
+:Wb move {layer} --after {other}                                   *:Wb-move*
+                        Move a layer so it runs right after {other}: its
+                        __init__ line and its call in forward() move, and
+                        the ripple fixes sizes. Inside an nn.Sequential the
+                        items are reordered.
+
 :Wb layer                                                         *:Wb-layer*
                         Float for the layer defined or called on the cursor
                         line: type, in/out shapes, parameter count and every

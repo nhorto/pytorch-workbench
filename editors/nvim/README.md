@@ -71,6 +71,7 @@ Run `:helptags ~/pytorch-workbench/editors/nvim/doc` once to get `:help wb`.
 | `:Wb add BatchNorm2d --after conv1 [--name bn1] [--arg k=v]` | add a torch.nn layer |
 | `:Wb remove dropout` | remove a layer and take its call out of `forward()` |
 | `:Wb rename fc1 head` | rename `self.<layer>` everywhere in the class |
+| `:Wb move dropout --after fc1` | move a layer to run right after another (init line and forward call), with the ripple |
 | `:Wb layer` | float for the layer on the cursor line (its definition or a `forward` call). `<CR>`/`e` on an argument asks for a new value and runs `:Wb set`; `q` closes |
 | `:Wb inspect` (or `:Wb`) | the `wb inspect` table in a scratch split (`q` closes) |
 | `:Wb refresh` | run inspect now |
