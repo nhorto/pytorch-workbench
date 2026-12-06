@@ -8,7 +8,11 @@ from .describe import describe
 from .edits import EditResult, Note, insert_layer, remove_layer, rename_layer, set_arg
 from .source import Parsed, WorkbenchError
 from .trace import trace
+from .data import get_dataset, sample
+from .runs import Run, RunStore, finish, init, log
+from .train import TrainConfig, train
 
 __all__ = ["describe", "set_arg", "insert_layer", "remove_layer", "rename_layer", "EditResult",
-           "Note", "Parsed", "WorkbenchError", "trace"]
+           "Note", "Parsed", "WorkbenchError", "trace",
+           "get_dataset", "sample", "Run", "RunStore", "init", "log", "finish", "TrainConfig", "train"]
 __version__ = "0.0.1"
