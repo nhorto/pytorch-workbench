@@ -401,6 +401,7 @@ def _sse(event: dict) -> str:
 def create_app(model_file="model.py", *, token=None, no_token=False, static=None,
                class_name=None, input_shape=None, open_url=None, heartbeat=HEARTBEAT):
     """Create an ASGI app for one model. Omitting the token generates a session token."""
+    import anyio
     from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -689,7 +690,7 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
             return
         await socket.accept()
 
-        async def receive():
+        async def receive(group):
             while True:
                 try:
                     incoming = await socket.receive_json()
@@ -698,28 +699,30 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
                     body = edit_adapter.validate_python(incoming)
                     result = await work(session.edit, body.model_dump())
                     queue.put_nowait({"type": "edit_result", **clean(result)})
+                except WebSocketDisconnect:
+                    group.cancel_scope.cancel()
+                    return
                 except ws_errors as exc:
                     status, body = problem(exc)
                     queue.put_nowait({"type": "error", "status": status, **body})
 
-        async def send():
-            while True:
-                await socket.send_json(await queue.get())
+        async def send(group):
+            try:
+                while True:
+                    await socket.send_json(await queue.get())
+            except (WebSocketDisconnect, RuntimeError):
+                group.cancel_scope.cancel()
 
+        # An anyio task group (not bare asyncio tasks) so that a cancelled connection, e.g. the
+        # server shutting down or a test client leaving mid-message, unwinds cleanly.
         async with subscription() as (queue, hello):
-            tasks = []
             try:
                 await socket.send_json(hello)
-                tasks = [asyncio.create_task(receive()), asyncio.create_task(send())]
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
-            except WebSocketDisconnect:
-                pass
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+            except (WebSocketDisconnect, RuntimeError):
+                return
+            async with anyio.create_task_group() as group:
+                group.start_soon(receive, group)
+                group.start_soon(send, group)
 
     frontend = Path(static).resolve() if static is not None else Path(__file__).resolve().parents[2] / "frontend"
     if static is not None or frontend.is_dir():
