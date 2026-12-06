@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .runs import RunStore, clean, number, restore, summarize
 from .errors import WorkbenchError
+from .probe_cli import parse_bytes
 
 
 def register(sub, common: argparse.ArgumentParser) -> None:
@@ -57,6 +58,9 @@ def register(sub, common: argparse.ArgumentParser) -> None:
     t.add_argument("--no-probe", dest="probe", action="store_false", default=None,
                    help="don't save feature-map snapshots at checkpoints")
     t.add_argument("--probe-channels", type=int, help="channels kept per tensor in snapshots (default: 8)")
+    t.add_argument("--probe-max-bytes", type=parse_bytes, metavar="N",
+                   help="size budget per snapshot, e.g. 500k (default: 1M; 0: none); over it, maps "
+                        "are shrunk and some values kept as stats only")
     t.add_argument("--resume", metavar="RUN[@STEP]", help="continue from a run's checkpoint (default: its last)")
     t.set_defaults(func=_guard(cmd_train))
 

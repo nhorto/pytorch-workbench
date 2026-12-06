@@ -61,7 +61,9 @@ edited and you get a warning saying where the model will fail.
 wb probe -f tests/fixtures/model.py                  # random weights (seed 0), synthetic digit 7
 wb probe --weights run.safetensors --digit 3
 wb probe --image photo.png --html probe.html          # self-contained page of feature maps
+wb probe --sample mnist:123                           # a real dataset example
 wb probe --json                                       # everything, for front ends
+wb probe --max-bytes 500k                             # a tighter size budget (default 2M)
 ```
 
 A real CPU forward pass on one input, recording every layer's input/output and every
@@ -70,6 +72,49 @@ vectors ≤ 4096 values, all adjustable) and each kept map is stored as uint8 wi
 min/max, so the whole probe of the example model is ~60 KB of JSON. Every tensor also gets
 health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). Needs
 `pip install -e ".[probe]"` (numpy, pillow, safetensors).
+
+**Input.** By default a synthetic hand-drawn digit 7 (`--digit` picks another), or `--image`
+(.png/.jpg resized to fit, or a model-ready .npy), or `--sample NAME[:SPLIT]:INDEX` for a real
+example from the trainer's datasets: `mnist`, `fashion-mnist` (both downloaded once, like
+`wb train`) or `fake` (seeded, offline). The split is `train`, `val` or `test` (default), so
+`mnist:123` is test image 123. With several `forward()` inputs it goes to the first float one,
+loaded in that input's shape. The sample is normalized as in training, and the report's
+`input` block says where it came from: `source: "sample"` plus `dataset`, `split`, `index`,
+`label` and `class_name` (training snapshots record their fixed validation image the same way).
+
+**Size budget.** Caps are per tensor, so a deep model (a ResNet-50, a 12-layer transformer)
+can still add up to many megabytes. The whole report also has a budget, `--max-bytes`
+(default 2 MB of compact JSON; `0` turns it off). A report under it is unchanged, byte for
+byte. Over it, the probe takes these steps in order, stopping as soon as it fits:
+
+1. at most 8 channels per tensor (and per conv kernel);
+2. maps ≤ 32 px, vectors ≤ 1024 values;
+3. values seen only on `forward()` lines (not a layer's output) become stats-only;
+4. at most 4 channels, maps ≤ 16 px, vectors ≤ 256 values;
+5. conv kernels dropped;
+6. values for every 2nd layer output only, then every 4th, 8th, …, then none;
+7. the probe input's and the output's values dropped too.
+
+Every tensor always keeps its shape and health stats, and the same model, input and budget
+always give the same report. Shrinking re-pools the stored maps, so there is no second forward
+pass. A 60-layer test CNN (16 channels at 32×32) goes from 2.96 MB to 1.50 MB at the default
+budget (step 1 is enough). The report then has a `budget` block that a front end can turn into
+"maps hidden to save space". At `--max-bytes 1M` the same model gives:
+
+```json
+"budget": {"max_bytes": 1000000, "used_bytes": 826645, "over": false,
+           "applied": ["at most 8 channels per tensor", "forward-line values: stats only"],
+           "shrunk": [{"cap": "max_channels", "from": 16, "to": 8}],
+           "dropped": [{"tensor": "t2", "where": "line 71: x = F.relu(self.c0(x))", "why": "line value"}, ...]}
+```
+
+A step that would change nothing (here maps ≤ 32 px, as the maps are already 32 px) is skipped.
+
+`caps`, each tensor's `notes` and `capped` describe what is left. A dropped tensor has
+`"dropped": true` and no `data` or `channels_shown`; `decode()` returns `None` for it. `over` is
+true only when even stats alone don't fit. Training snapshots use the same budget, set per run
+with `probe_max_bytes` (`wb train --probe-max-bytes`, default 1 MB, since a run saves one per
+checkpoint), and the run report says when maps were shrunk or hidden.
 
 ## Layout
 
@@ -111,7 +156,9 @@ health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). 
   the first input (`--input 1,28,28`, as before). It wins over the file, input by input.
 - The trace, graph (one input node per argument), probe and edits all use every input. The probe
   feeds token ids below the smallest `nn.Embedding` size, a bool mask that is True over the first
-  3/4 of the last dimension, and the digit or `--image` to the first float input. `describe()` /
+  3/4 of the last dimension, and the digit, `--image` or `--sample` (in that input's shape) to the
+  first float input. The size budget covers every input; each one keeps its values until the
+  very last budget step. `describe()` /
   `wb inspect --json` list them as `"inputs": [{name, shape, dtype}]`; `input_shape` stays the
   first input's. `wb train` still trains single-input models only and says so for the others.
 - Only **definitions** in the model file are run: imports, classes, functions, plain constants
@@ -195,7 +242,7 @@ local machine you can disable the check with `--no-token`. The server executes t
 | `POST /api/train` | Trainer settings such as `{"dataset":"fake","max_steps":20}` → `{run}` on start |
 | `POST /api/runs/{name}/stop` | Writes the run's STOP file and returns `{run, stop_requested}` |
 | `POST /api/runs/{name}/restore` | `{step?, code, weights, base_version?}` → restore result with `version` for code restores |
-| `GET /api/probe` | Optional `digit`, `weights=RUN@STEP`, `max_channels` and `input` query parameters → probe report |
+| `GET /api/probe` | Optional `digit`, `sample` (e.g. `mnist:123`, as `wb probe --sample`), `weights=RUN@STEP`, `max_channels`, `input` and `max_bytes` (size budget in bytes, default 2000000, `0` for none) query parameters → probe report |
 
 Edit arguments are `{path, param, value}` for `set`, `{after, type_name, args?, name?}` for
 `add`, `{path}` for `remove`, `{path, new_name}` for `rename`, and `{path, after}` for `move`. String values are Python

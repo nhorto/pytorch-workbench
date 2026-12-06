@@ -66,6 +66,7 @@ class TrainConfig:
     input_shape: list | None = None
     probe: bool = True                  # save feature maps of one fixed val image at start + each checkpoint
     probe_channels: int = 8             # channels kept per tensor in those snapshots
+    probe_max_bytes: int | None = 1_000_000  # size budget per snapshot (JSON bytes); None or 0: none
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "TrainConfig":
@@ -86,6 +87,8 @@ class TrainConfig:
         for k in ("epochs", "batch_size", "checkpoint_every", "eval_every", "log_every", "eval_size", "threads"):
             if getattr(self, k) is not None and getattr(self, k) < 1:
                 raise WorkbenchError(f"{k} should be at least 1")
+        if self.probe_max_bytes is not None and self.probe_max_bytes < 0:
+            raise WorkbenchError("probe_max_bytes should be at least 0")
         if self.max_steps is not None and self.max_steps < 0:
             raise WorkbenchError("max_steps should be at least 0")
         if self.input_shape is not None:
@@ -337,14 +340,16 @@ def train(code_or_path="model.py", config=None, callbacks=None, *, name: str | N
 
     # Feature-map snapshots: one fixed validation image, run through the model at the start and at
     # every checkpoint, so a dashboard can show the maps sharpening as training goes.
-    probe_x, probe_note, probe_failed = None, None, False
+    probe_x, probe_note, probe_info, probe_failed = None, None, None, False
     if cfg.probe:
         want = 7 if train_ds.num_classes > 7 else 0
         hits = (val_ds.y == want).nonzero()
         i = int(hits[0]) if len(hits) else 0
         probe_x = val_ds.x[i].clone()
         label = int(val_ds.y[i])
-        probe_note = f"{cfg.dataset} val #{i} (label {val_ds.classes[label] if val_ds.classes else label})"
+        class_name = val_ds.classes[label] if val_ds.classes else str(label)
+        probe_note = f"{cfg.dataset} val #{i} (label {class_name})"
+        probe_info = {"dataset": val_ds.name, "split": "val", "index": i, "label": label, "class_name": class_name}
 
     def save_probe(step: int) -> None:
         nonlocal probe_failed
@@ -355,8 +360,8 @@ def train(code_or_path="model.py", config=None, callbacks=None, *, name: str | N
 
             weights = {k: v.detach().to("cpu") for k, v in model.state_dict().items()}
             r = run_probe(code, class_name=parsed.class_name, input_shape=input_shape, filename=filename,
-                          weights=weights, sample=probe_x, sample_note=probe_note,
-                          max_channels=cfg.probe_channels)
+                          weights=weights, sample=probe_x, sample_note=probe_note, sample_info=probe_info,
+                          max_channels=cfg.probe_channels, max_bytes=cfg.probe_max_bytes)
             r["step"] = step
             r.pop("timings_ms", None)
             out = run.dir / "probes" / f"step-{step:06d}.json"

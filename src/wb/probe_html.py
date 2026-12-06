@@ -13,6 +13,7 @@ import io
 import numpy as np
 
 from .probe import decode, step_label
+from .probe_cli import sample_label
 
 # matplotlib's viridis at 0, 0.1, ..., 1
 _VIRIDIS = ["440154", "482475", "414487", "355f8d", "2a788e", "21918c",
@@ -210,7 +211,7 @@ def to_html(r: dict, title: str | None = None) -> str:
     if inp.get("tensor") in t:
         src = inp.get("source")
         what = {"digit": f"synthetic digit {inp.get('digit')}", "image": inp.get("path", "image"),
-                "npy": inp.get("path", ".npy"), "sample": "sample", "noise": "seeded noise"}.get(src, src)
+                "npy": inp.get("path", ".npy"), "sample": sample_label(inp), "noise": "seeded noise"}.get(src, src)
         notes = "".join(f"<li>{e(n)}</li>" for n in inp.get("notes", []))
         out.append(f"<div class='card'><h3>probe input</h3><p class='meta'>{e(str(what))} · normalize "
                    f"{e(str(inp.get('normalize')))}</p>{_input_figure(t[inp['tensor']])}"
@@ -225,6 +226,14 @@ def to_html(r: dict, title: str | None = None) -> str:
                    f"{pred['classes']} classes</p><table>{rows}</table></div>")
     out.append("</div>")
 
+    b = r.get("budget")
+    if b:
+        over = (" Even stats only, the report is still over budget." if b["over"] else "")
+        steps = "".join(f"<li>{e(a)}</li>" for a in b["applied"])
+        out.append(f"<div class='card'><h3>size budget</h3><p class='meta'>{b['used_bytes']:,} of "
+                   f"{b['max_bytes']:,} bytes. To fit, the probe took these steps and hid the values of "
+                   f"{len(b['dropped'])} tensors or kernels to save space (stats are kept).{over}</p>"
+                   f"<ul>{steps}</ul></div>")
     if r["capped"]:
         caps = "".join(f"<li><span class=mono>{e(c['where'])}</span>: {e('; '.join(c['notes']))}</li>"
                        for c in r["capped"])
@@ -257,6 +266,8 @@ def to_html(r: dict, title: str | None = None) -> str:
             else:
                 head = f"<span class=muted>line {step['line']}</span> <span class=mono>{e(step['code'])}</span>"
             notes = "".join(f"<p class=note>{e(n)}</p>" for n in td["notes"])
+            if td.get("dropped"):
+                notes += "<p class=note>values hidden to save space (size budget); stats are over all values</p>"
             out.append(f"<div class='card'><h3>{head}</h3><p class='meta mono'>{_shape(td['shape'])} · "
                        f"{_stats_line(td['stats'])}{calls}</p>{notes}{tensor_figure(td, label)}</div>")
 

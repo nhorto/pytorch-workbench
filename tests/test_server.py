@@ -213,6 +213,20 @@ def test_runs_listing_and_probe(client):
     tensor = report["tensors"][first["outputs"][0]]
     assert tensor["kind"] == "maps"
     assert tensor["data"]["shape"] == [2, 28, 28]
+    assert "budget" not in report
+
+
+def test_probe_dataset_sample_and_size_budget(client):
+    response = client.get("/api/probe", params={"sample": "fake:val:3", "max_bytes": 20_000})
+    assert response.is_success, response.text
+    assert len(response.content) <= 20_000
+    report = response.json()
+    assert report["error"] is None
+    inp = report["input"]
+    assert (inp["source"], inp["dataset"], inp["split"], inp["index"]) == ("sample", "fake", "val", 3)
+    assert report["budget"]["max_bytes"] == 20_000 and report["budget"]["dropped"]
+    bad = client.get("/api/probe", params={"sample": "nope:1"})
+    assert bad.status_code == 422 and "unknown dataset" in bad.json()["error"]
 
 
 def test_real_training_stream_and_restore(client, model_file):
