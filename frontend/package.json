@@ -1,0 +1,37 @@
+{
+  "name": "wb-frontend",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "description": "The pytorch-workbench (wb) web front end: API client, store, code editor, layer list and a plain shell.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-python": "6.2.1",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@lezer/highlight": "1.2.5",
+    "@replit/codemirror-vim": "6.4.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "three": "0.187.0",
+    "uplot": "1.6.32"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "@types/react": "18.3.32",
+    "@types/react-dom": "18.3.7",
+    "@types/three": "0.187.0",
+    "@vitejs/plugin-react": "5.2.0",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "4.1.12"
+  }
+}

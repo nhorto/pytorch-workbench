@@ -6,3 +6,6 @@ __pycache__/
 runs/
 .wb/
 .claude/
+node_modules/
+# the built front end (npm run build in frontend/)
+src/wb/web/

@@ -1,8 +1,9 @@
 # pytorch-workbench (`wb`)
 
 > **Status: early, engine only.** The engine, command line, local server and Neovim plugin work
-> and are tested on Windows, Linux and Windows on ARM. The visual front end (the 3D feature-map
-> view and the training dashboard) is not built yet. Expect breaking changes.
+> and are tested on Windows, Linux and Windows on ARM. The web front end (`frontend/`) has its
+> foundation: the code editor, layer list and typed edits. The 3D feature-map view and the
+> training dashboard are not built yet. Expect breaking changes.
 
 Your `model.py`, made visible. The `.py` file is the source of truth: the workbench reads it
 (layers, shapes, line numbers) and makes small, exact edits to it. Any front end (3D stage,
@@ -134,6 +135,7 @@ checkpoint), and the run report says when maps were shrunk or hidden.
 | `src/wb/server.py`, `history.py`, `discovery.py` | the local server, undo/redo history, `.wb/server.json` |
 | `src/wb/cli.py` | the `wb` command |
 | `editors/nvim/` | the Neovim plugin (`:Wb`), see its README |
+| `frontend/` | the web front end (Vite + React + TypeScript): API client, store, code editor, layer list; builds into `src/wb/web/` |
 
 ## Conventions the engine understands
 
@@ -219,12 +221,19 @@ python -m pip install -e ".[server]"
 wb serve -f tests/fixtures/model.py --open
 ```
 
-The default address is `http://127.0.0.1:8765/`. Use `--static DIR` to serve a frontend
-directory, or put a `frontend/` directory beside `src/` in a source checkout. Otherwise the
-server serves the built-in debug page.
+The default address is `http://127.0.0.1:8765/`. The server picks what to show at `/` in this
+order:
+
+1. `--static DIR`, if you give one;
+2. the built web app in `src/wb/web/` (run `npm run build` in `frontend/`; see
+   [frontend/README.md](frontend/README.md));
+3. the built-in debug page.
+
+The debug page is also always available at `/debug`. In the front end's `index.html`, the text
+`__WB_TOKEN__` is replaced with the session token.
 
 Every POST, the WebSocket and the event stream require the startup token in the `X-WB-Token`
-header or the `token` query parameter. The debug page uses it automatically. For integrations on a trusted
+header or the `token` query parameter. The web app and the debug page use it automatically. For integrations on a trusted
 local machine you can disable the check with `--no-token`. The server executes the model file.
 
 | Method and path | Request and response |

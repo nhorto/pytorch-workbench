@@ -203,6 +203,55 @@ def test_static_page(model_file, tmp_path):
         assert model(client)["code"] == MODEL
 
 
+def built_app(tmp_path):
+    web = tmp_path / "web"
+    (web / "assets").mkdir(parents=True)
+    (web / "index.html").write_text('<meta name="wb-token" content="__WB_TOKEN__">'
+                                    '<script type="module" src="/assets/app.js"></script>', encoding="utf-8")
+    (web / "assets" / "app.js").write_text("console.log('wb')", encoding="utf-8")
+    return web
+
+
+def test_built_app_gets_token_and_debug_page_stays(model_file, tmp_path):
+    web = built_app(tmp_path)
+    app = create_app(model_file, web=web)
+    token = app.state.token
+    with TestClient(app) as client:
+        for path in ("/", "/index.html"):
+            page = client.get(path)
+            assert page.is_success and f'content="{token}"' in page.text
+            assert "__WB_TOKEN__" not in page.text and page.headers["cache-control"] == "no-store"
+        assert client.get("/assets/app.js").text == "console.log('wb')"
+        debug = client.get("/debug")
+        assert debug.is_success and json.dumps(token) in debug.text and "<h2>Edit model</h2>" in debug.text
+        assert model(client)["code"] == MODEL
+    with TestClient(create_app(model_file, web=web, no_token=True)) as client:
+        assert 'content=""' in client.get("/").text
+    with TestClient(create_app(model_file, web=tmp_path / "not-built")) as client:
+        assert "<h2>Edit model</h2>" in client.get("/").text  # no build: the debug page
+        assert client.get("/").text == client.get("/debug").text
+
+
+def test_static_dir_gets_token_too(model_file, tmp_path):
+    app = create_app(model_file, static=built_app(tmp_path))
+    with TestClient(app) as client:
+        assert f'content="{app.state.token}"' in client.get("/").text
+        assert "<h2>Edit model</h2>" in client.get("/debug").text
+
+
+def test_real_build_index_has_token_slot(model_file):
+    from wb.server import WEB
+
+    if not (WEB / "index.html").is_file():
+        pytest.skip("front end not built (npm run build in frontend/)")
+    assert "__WB_TOKEN__" in (WEB / "index.html").read_text(encoding="utf-8")
+    app = create_app(model_file)
+    with TestClient(app) as client:
+        page = client.get("/").text
+        assert f'<meta name="wb-token" content="{app.state.token}">' in page
+        assert "<h2>Edit model</h2>" in client.get("/debug").text
+
+
 def test_runs_listing_and_probe(client):
     assert client.get("/api/runs").json()["runs"] == []
     response = client.get("/api/probe", params={"digit": 7, "max_channels": 2})

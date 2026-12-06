@@ -1,0 +1,49 @@
+/*
+ * The shared visual language (visual-pytorch-council/mockup/concepts/BRIEF.md): dark only,
+ * graphite chrome, a pure black void for 3D, viridis for data, warm-grey wireframe, yellow
+ * for "look here", orange for kernels, blue for skip connections. IBM Plex Sans/Mono.
+ */
+:root {
+  color-scheme: dark;
+
+  /* chrome */
+  --void: #000;
+  --bg: #0b0b0a;
+  --chrome: #0f0f0e;
+  --panel: #141412;
+  --panel-2: #1a1916;
+  --panel-3: #22211c;
+  --line: #262520;
+  --line-2: #37352e;
+
+  /* text */
+  --fg: #e9e5dc;
+  --fg-2: #b4ad9f;
+  --fg-3: #7d776b;
+  --fg-4: #58534a;
+
+  /* meaning */
+  --wire: #948979;
+  --look: #ffd35a;
+  --kernel: #eb8423;
+  --skip: #65c8d0;
+  --ok: #7fcf8a;
+  --bad: #ff6b5e;
+  --ax-c: #b994ff;
+  --ax-hw: #5fd4c4;
+  --add-bg: rgba(127, 207, 138, 0.14);
+  --del-bg: rgba(255, 107, 94, 0.13);
+
+  /* viridis, for data (low to high) */
+  --viridis-0: #440154;
+  --viridis-1: #3b528b;
+  --viridis-2: #21918c;
+  --viridis-3: #5ec962;
+  --viridis-4: #fde725;
+
+  --font-ui: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-code: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+
+  --radius: 4px;
+  --header-h: 44px;
+}
