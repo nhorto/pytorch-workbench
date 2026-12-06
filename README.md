@@ -75,7 +75,8 @@ health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). 
 
 | file | job |
 |---|---|
-| `src/wb/source.py` | parse with LibCST: model class, layers, arguments, line numbers |
+| `src/wb/source.py` | parse with LibCST: model class, layers, arguments, line numbers, declared inputs |
+| `src/wb/inputs.py` | the input spec (`--input` syntax, overrides by name), no torch needed |
 | `src/wb/trace.py` | run on the meta device: per-line and per-layer shapes, params, size mismatches |
 | `src/wb/edits.py` | `set_arg`, `insert_layer`, `remove_layer`, `rename_layer` + ripple + comments |
 | `src/wb/describe.py` | everything a front end needs to draw the model, as JSON |
@@ -99,6 +100,20 @@ health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). 
   `INPUT_SHAPE = (1, 28, 28)`, or `--input 1,28,28`. The batch dimension is not included.
 - Inputs that aren't float (token ids for `nn.Embedding`) name their dtype after the shape,
   `# x: [16] long`, or with a module-level `INPUT_DTYPE = "long"`.
+- A `forward()` with several inputs gives each one by name, in the same comment
+  (`def forward(self, x, mask):  # x: [16] long, mask: [16] bool`; for a signature over several
+  lines, a comment after each argument works too) or with dicts:
+  `INPUT_SHAPE = {"img": (3, 32, 32), "meta": (10,)}`, `INPUT_DTYPE = {"x": "long"}`. A plain
+  tuple or string is the first input's. Every required argument needs a shape; an argument
+  with a default (`mask=None`) is only passed when it has one, otherwise it keeps its default.
+- `--input` takes `[NAME=]SHAPE[:DTYPE]` and can be repeated: `--input img=3,32,32 --input meta=10`,
+  `--input x=16:long`, or in one string `--input "x=16:long mask=16:bool"`. Without a name it is
+  the first input (`--input 1,28,28`, as before). It wins over the file, input by input.
+- The trace, graph (one input node per argument), probe and edits all use every input. The probe
+  feeds token ids below the smallest `nn.Embedding` size, a bool mask that is True over the first
+  3/4 of the last dimension, and the digit or `--image` to the first float input. `describe()` /
+  `wb inspect --json` list them as `"inputs": [{name, shape, dtype}]`; `input_shape` stays the
+  first input's. `wb train` still trains single-input models only and says so for the others.
 - Only **definitions** in the model file are run: imports, classes, functions, plain constants
   and any assignment the model uses. Other top-level code (a training loop, plots, `model = Net()`,
   dataset downloads, notebook cells, `if __name__ == "__main__":`) is skipped, so a percent-format
@@ -180,11 +195,13 @@ local machine you can disable the check with `--no-token`. The server executes t
 | `POST /api/train` | Trainer settings such as `{"dataset":"fake","max_steps":20}` → `{run}` on start |
 | `POST /api/runs/{name}/stop` | Writes the run's STOP file and returns `{run, stop_requested}` |
 | `POST /api/runs/{name}/restore` | `{step?, code, weights, base_version?}` → restore result with `version` for code restores |
-| `GET /api/probe` | Optional `digit`, `weights=RUN@STEP` and `max_channels` query parameters → probe report |
+| `GET /api/probe` | Optional `digit`, `weights=RUN@STEP`, `max_channels` and `input` query parameters → probe report |
 
 Edit arguments are `{path, param, value}` for `set`, `{after, type_name, args?, name?}` for
 `add`, `{path}` for `remove`, `{path, new_name}` for `rename`, and `{path, after}` for `move`. String values are Python
-expressions. A dry run returns the proposed code and keeps the current version. Versions are
+expressions. `POST /api/edit`, `POST /api/describe` and `GET /api/probe` take an optional `input` that
+replaces the server's `--input` for that request: the `--input` syntax (`"x=16:long mask=16:bool"`),
+a shape (`[1, 28, 28]`), `{"img": [3, 32, 32], "meta": "10:double"}` or `[{name, shape, dtype}]`. A dry run returns the proposed code and keeps the current version. Versions are
 SHA-256 hashes of the file's bytes, including any BOM and line endings. Stale writes return
 HTTP 409 with `{error, version}`.
 
