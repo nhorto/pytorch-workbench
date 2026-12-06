@@ -5,7 +5,9 @@ editor shape hints). The output is plain JSON-able data.
 """
 from __future__ import annotations
 
-from .source import Parsed, WorkbenchError
+import inspect
+
+from .source import Parsed, WorkbenchError, nn_params
 from .trace import trace
 
 
@@ -34,6 +36,14 @@ def describe(code: str, class_name: str | None = None, input_shape=None,
                         for n, a in p.bind(ref).items()]
             except WorkbenchError:
                 pass
+        signature = []
+        if ref.known and ref.items is None:
+            try:  # every constructor parameter, for editor completion of `wb set layer.<param>`
+                signature = [{"name": q.name,
+                              "default": None if q.default is inspect.Parameter.empty else repr(q.default)}
+                             for q in nn_params(ref.type)]
+            except (AttributeError, TypeError, ValueError):
+                pass
         layers.append({
             "path": path,
             "type": ref.type,
@@ -44,6 +54,7 @@ def describe(code: str, class_name: str | None = None, input_shape=None,
             "line": p.line(ref.call),
             "end_line": p.end_line(ref.call),
             "args": args,
+            "signature": signature,
             "calls": [p.line(c) for c in p.calls.get(path, [])],
             "in": info.get("in"),
             "out": info.get("out"),
