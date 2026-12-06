@@ -19,6 +19,13 @@ def test_layers_lines_shapes_params():
     assert [a["name"] for a in rows["conv1"]["args"]] == ["in_channels", "out_channels", "kernel_size", "padding"]
 
 
+def test_signature_lists_every_constructor_parameter():
+    rows = {l["path"]: l for l in describe(MODEL)["layers"]}
+    sig = {s["name"]: s["default"] for s in rows["fc1"]["signature"]}
+    assert list(sig)[:3] == ["in_features", "out_features", "bias"]
+    assert sig["in_features"] is None and sig["bias"] == "True"
+
+
 def test_traced_shapes_match_the_hand_written_comments():
     d = describe(MODEL)
     lines = MODEL.splitlines()
