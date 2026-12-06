@@ -178,7 +178,7 @@ end
 --- Apply new code to a buffer (minimal hunks, one undo step) and flash the changed lines.
 function M.apply(buf, code)
   buf = bufnr(buf)
-  local ranges = apply.apply_code(buf, code)
+  local ranges = apply.apply_code(buf, code, { clear_ns = { render.ns_vt } })
   if #ranges > 0 then
     apply.flash(buf, ranges, config.options.flash_ms)
   end

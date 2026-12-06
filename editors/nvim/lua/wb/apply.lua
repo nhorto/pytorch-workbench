@@ -44,8 +44,11 @@ end
 --- Replace the buffer's text with `code`, touching only the lines that differ.
 --- All hunks are applied bottom-up in one go, so they form a single undo step and marks,
 --- extmarks and the cursor outside the changed lines stay put.
+--- opts.clear_ns: namespaces whose extmarks on replaced lines are removed first (the shape
+--- hints there are out of date, and nvim_buf_set_lines would push them onto the next line).
 --- Returns the changed line ranges in the new buffer: { {first, last}, ... } (1-based).
-function M.apply_code(buf, code)
+function M.apply_code(buf, code, opts)
+  opts = opts or {}
   local old_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local new_lines = M.split(code)
   local hunks = M.hunks(old_lines, new_lines)
@@ -59,6 +62,11 @@ function M.apply_code(buf, code)
     local repl = vim.list_slice(new_lines, sb, sb + cb - 1)
     -- With count_a == 0 the hunk is an insertion *after* line start_a.
     local first = ca == 0 and sa or sa - 1
+    if ca > 0 then
+      for _, ns in ipairs(opts.clear_ns or {}) do
+        vim.api.nvim_buf_clear_namespace(buf, ns, first, first + ca)
+      end
+    end
     vim.api.nvim_buf_set_lines(buf, first, first + ca, false, repl)
     if cb > 0 then
       table.insert(ranges, 1, { sb, sb + cb - 1 })

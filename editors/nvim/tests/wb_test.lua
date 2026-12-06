@@ -151,6 +151,7 @@ test(":Wb set applies the CLI's code as one undo step; marks and cursor stay", f
   local orig = lines(buf)
   vim.api.nvim_buf_set_mark(buf, "a", 20, 4, {})
   vim.api.nvim_win_set_cursor(0, { 21, 8 })
+  inspect(buf)
   local before = seq(buf)
   local r = edit(buf, "set", { "conv2.out_channels", "64" })
   ok(r.ok, "edit failed")
@@ -165,6 +166,13 @@ test(":Wb set applies the CLI's code as one undo step; marks and cursor stay", f
   ok(notified("wb: conv2.out_channels: 32 → 64; ripple fc1.in_features: 32 * 6 * 6 → 64 * 6 * 6; "
     .. "3 shape comments updated", vim.log.levels.INFO), "one-line notes")
   ok(#vim.api.nvim_buf_get_extmarks(buf, apply.ns_flash, 0, -1, {}) > 0, "changed lines flashed")
+  -- out-of-date hints on replaced lines are gone, not pushed onto the next line
+  local vt = vtext(buf)
+  eq(vt[10], nil, "line 10 hint")
+  eq(vt[11], { "[1152] → [1152]  0 params", "WbLayer" }, "line 11 hint")
+  eq(vt[12], nil, "line 12 hint")
+  eq(vt[13], nil, "blank line 13")
+  eq(#vim.api.nvim_buf_get_extmarks(buf, render.ns_vt, { 10, 0 }, { 10, -1 }, {}), 1, "one mark on line 11")
   undo(buf)
   eq(lines(buf), orig, "u restores the original exactly")
 end)
