@@ -148,6 +148,8 @@ def build_parser() -> argparse.ArgumentParser:
     probe_cli.register(sub, common)
     from .runs_cli import register as register_runs
     register_runs(sub, common)
+    from .server import register as register_server
+    register_server(sub, common)
     return ap
 
 
