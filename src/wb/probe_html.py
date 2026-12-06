@@ -191,7 +191,7 @@ def to_html(r: dict, title: str | None = None) -> str:
     out.append(f"<h1>{e(r['class'])} <span class='muted mono'>{e(str(r.get('file', '')))}</span></h1>")
     out.append(f"<p class='meta mono'>input {_shape(r['input_shape'])} → output "
                f"{_shape(r['output_shape']) if r['output_shape'] is not None else '–'} · weights: {e(wtxt)}"
-               f" · {r['timings_ms'].get('total', 0):.0f} ms</p>")
+               f" · {r.get('timings_ms', {}).get('total', 0):.0f} ms</p>")
     if r["error"]:
         ln = r["error"]["line"]
         out.append(f"<div class='card bad'>error{f' at line {ln}' if ln else ''}: {e(r['error']['message'])}</div>")
