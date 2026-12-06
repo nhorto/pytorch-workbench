@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 *.wb-tmp
 runs/
+# (training run folders; the front end's runs view is source)
+!frontend/src/runs/
 .wb/
 .claude/
 node_modules/

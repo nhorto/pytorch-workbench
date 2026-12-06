@@ -65,7 +65,9 @@ npm run typecheck
 | `src/api/selection.ts` | What a selection means in the code, and what the cursor line selects |
 | `src/api/probeScheduler.ts` | Debounced, cancellable probing |
 | `src/shell/` | `Header`, `StageSlot`, `ProbeControl` and the stage contract |
-| `src/stage/` | The 3D feature-map stage (three.js), behind `createStage()` |
+| `src/stage/` | The 3D feature-map stage (three.js), behind `createStage()`. `compat.ts` refuses a probe made from a different model (another class, other layers or shapes) |
+| `src/train/` | The Train tab: settings and Start/Stop (`POST /api/train`, read-only while a run is live), the run dashboard (status, step/total, ETA, health, uPlot loss and accuracy charts from stored and live metrics), and the Model/Train/Runs tabs |
+| `src/runs/` | The Runs tab: the run list, compare two runs (settings, layer-level code changes, diff, metric overlay), restore a checkpoint's code and/or weights, and the snapshot scrubber that plays a run's saved feature maps on its own stage |
 | `src/styles/tokens.css` | The shared palette and fonts as CSS variables |
 
 ### Versions and conflicts

@@ -205,6 +205,20 @@ class ModelSession:
         run, _ = self.find_run(name)
         return clean({"run": run.meta, "metrics": run.metrics()})
 
+    def run_probes(self, name):
+        """The steps of a run's saved feature-map snapshots (runs/<name>/probes/step-*.json)."""
+        run, _ = self.find_run(_run_name(name))
+        return {"run": run.name, "steps": run.probes()}
+
+    def run_probe(self, name, step):
+        """One saved snapshot, as the trainer wrote it (wb.probe/1 plus `step`)."""
+        run, _ = self.find_run(_run_name(name))
+        steps = run.probes()
+        if step not in steps:
+            raise NotFound(f"run {run.name} has no snapshot at step {step} "
+                           f"(have: {', '.join(map(str, steps)) or 'none'})")
+        return run.probe_at(step)
+
     def compare(self, a, b):
         first, _ = self.find_run(a)
         second, _ = self.find_run(b)
@@ -416,6 +430,7 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
     with no_token)."""
     import anyio
     from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+    from fastapi import Path as PathParam
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
     from fastapi.staticfiles import StaticFiles
@@ -631,6 +646,14 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
     @app.get("/api/runs/{name}")
     async def run(name: str):
         return await work(session.run_details, name)
+
+    @app.get("/api/runs/{name}/probes")
+    async def run_probes(name: str):
+        return await work(session.run_probes, name)
+
+    @app.get("/api/runs/{name}/probes/{step}")
+    async def run_probe(name: str, step: Annotated[int, PathParam(ge=0)]):
+        return await work(session.run_probe, name, step)
 
     @app.post("/api/train", dependencies=protected)
     async def train(config: dict):

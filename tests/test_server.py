@@ -312,6 +312,31 @@ def test_real_training_stream_and_restore(client, model_file):
     assert client.get("/api/history").json()[-1]["source"] == "restore"
 
 
+def test_run_probe_snapshots(client, model_file):
+    from wb.train import train
+
+    run = train(model_file, {"dataset": "fake", "max_steps": 4, "checkpoint_every": 2, "eval_every": 2,
+                             "threads": 1}, name="snaps", verbose=False)
+    listed = client.get("/api/runs/snaps/probes")
+    assert listed.is_success, listed.text
+    assert listed.json() == {"run": "snaps", "steps": [0, 2, 4]} == {"run": "snaps", "steps": run.probes()}
+    snapshot = client.get("/api/runs/snaps/probes/2")
+    assert snapshot.is_success, snapshot.text
+    body = snapshot.json()
+    assert body["format"] == "wb.probe/1" and body["step"] == 2 and body["class"] == "Net"
+    assert body == run.probe_at(2)
+
+    missing = client.get("/api/runs/snaps/probes/3")
+    assert missing.status_code == 404 and "have: 0, 2, 4" in missing.json()["error"]
+    assert client.get("/api/runs/nope/probes").status_code == 404
+    assert client.get("/api/runs/snaps/probes/-1").status_code == 422
+    assert client.get("/api/runs/snaps/probes/x").status_code == 422
+    for bad in ("snaps@2", "a%20b", "..", "%2E%2E"):
+        response = client.get(f"/api/runs/{bad}/probes")
+        assert response.status_code in (404, 422), (bad, response.status_code)
+        assert response.status_code == 404 or "run name" in response.json()["error"]
+
+
 def test_move_edit(client, model_file):
     result = edit(client, op="move", path="dropout", after="fc1")
     assert result["written"] and any(n["text"].startswith("moved dropout") for n in result["notes"])
