@@ -1,15 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { annotationsFor, formatShape } from "../editor/annotations";
+import { annotationsFor, formatShape, shapeComment } from "../editor/annotations";
 import { MODEL, modelResponse } from "./fixtures";
 
 describe("annotationsFor", () => {
-  it("puts a shape hint on forward() lines and notices matching comments", () => {
+  it("hints only lines without a matching shape comment", () => {
+    // line 15 says "# [16, 28, 28]" already; line 20 (dropout) has no comment
     const a = annotationsFor(modelResponse(), MODEL, null);
-    expect(a.hints).toEqual([
-      { line: 15, text: "[16, 28, 28]", same: true },
-      { line: 20, text: "[1152]", same: false },
-    ]);
+    expect(a.hints).toEqual([{ line: 20, text: "[1152]", stale: null }]);
     expect(a.marks).toEqual([]);
+  });
+
+  it("marks a shape comment that disagrees with the trace as stale", () => {
+    const desc = { ...modelResponse(), forward: [{ line: 15, code: "x = F.relu(self.conv1(x))", shape: [32, 28, 28] }] };
+    expect(annotationsFor(desc, MODEL, null).hints).toEqual([{ line: 15, text: "[32, 28, 28]", stale: "[16,28,28]" }]);
+  });
+
+  it("reads shape comments, not other comments", () => {
+    expect(shapeComment("x = f(x)  # [16, 28, 28]")).toBe("[16,28,28]");
+    expect(shapeComment("x = f(x)  #[2, 3], [4]")).toBe("[2,3],[4]");
+    expect(shapeComment("x = self.dropout(x)  # try 0.5?")).toBeNull();
+    expect(shapeComment("x = f(x)")).toBeNull();
   });
 
   it("marks mismatch and error lines", () => {

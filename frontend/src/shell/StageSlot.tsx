@@ -1,32 +1,40 @@
 /**
- * Where the 3D stage goes. It is loaded from src/stage/index.ts when that file exists at build
- * time (import.meta.glob is resolved by Vite, so the build works with or without it); otherwise
- * a placeholder shows the model's pipeline. The stage gets the description and the probe, and
- * selection runs both ways between it and the layer list.
+ * The 3D stage in the shell. It is loaded from src/stage/index.ts when that file exists at build
+ * time (import.meta.glob is resolved by Vite, so the build works without it); otherwise a
+ * placeholder shows the model's pipeline.
+ *
+ * - Model: every new description goes to setModel.
+ * - Probe: GET /api/probe after every version change or new probe input, debounced, with stale
+ *   requests cancelled (ProbeScheduler); the report goes to setProbe. A failed probe leaves the
+ *   shapes-only view and a quiet note in the probe control.
+ * - Selection: a click in the stage selects in the store (by "stage", so it is not sent back);
+ *   a selection made in the list or editor reaches the stage through select().
+ * - Size: a ResizeObserver calls resize(); the stage is disposed on unmount.
  */
-import { useEffect, useRef, useState } from "react";
-import { loadProbe } from "../api/actions";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ProbeScheduler } from "../api/probeScheduler";
 import { useDeps, useWb } from "../api/react";
 import { formatShape } from "../editor/annotations";
+import { ProbeControl } from "./ProbeControl";
 import type { Stage, StageModule } from "./stageContract";
 
 const modules = import.meta.glob<StageModule>("../stage/index.ts");
 const loadStage = Object.values(modules)[0] ?? null;
-
-/** Wait this long after the last change before probing again (a real CPU forward pass). */
-const PROBE_DELAY = 400;
 
 export function StageSlot() {
   const deps = useDeps();
   const model = useWb((s) => s.model);
   const version = useWb((s) => s.version);
   const selection = useWb((s) => s.selection);
-  const probe = useWb((s) => s.probe);
+  const selectedBy = useWb((s) => s.selectedBy);
+  const query = useWb((s) => s.probe.query);
+  const report = useWb((s) => s.probe.report);
   const host = useRef<HTMLDivElement>(null);
   const [stage, setStage] = useState<Stage | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  const scheduler = useMemo(() => new ProbeScheduler(deps), [deps]);
 
-  // Load and mount the stage once.
+  // Load and mount the stage once; dispose it on unmount.
   useEffect(() => {
     if (!loadStage || !host.current) return undefined;
     const container = host.current;
@@ -37,7 +45,7 @@ export function StageSlot() {
       .then((mod) => {
         if (disposed) return;
         created = mod.createStage(container, {
-          onSelect: (path) => deps.dispatch({ type: "select", path }),
+          onSelect: (path) => deps.dispatch({ type: "select", path, by: "stage" }),
         });
         observer = new ResizeObserver(() => created?.resize());
         observer.observe(container);
@@ -52,31 +60,32 @@ export function StageSlot() {
     };
   }, [deps]);
 
+  useEffect(() => () => scheduler.dispose(), [scheduler]);
+
   useEffect(() => {
     if (stage && model) stage.setModel(model);
   }, [stage, model]);
 
+  // The stage already shows its own pick; anything else is sent to it (and framed).
   useEffect(() => {
-    stage?.select(selection);
-  }, [stage, selection]);
+    if (stage && selectedBy !== "stage") stage.select(selection);
+  }, [stage, selection, selectedBy]);
 
-  // Probe the model whenever the file settles on a new version (only when a stage shows it).
+  // Probe whenever the file settles on a new version or the input changes.
+  const queryKey = JSON.stringify(query);
   useEffect(() => {
-    if (!stage || !version) return undefined;
-    const timer = setTimeout(() => void loadProbe(deps, { digit: 7 }), PROBE_DELAY);
-    return () => clearTimeout(timer);
-  }, [stage, version, deps]);
+    if (stage && version) scheduler.request();
+  }, [stage, version, queryKey, scheduler]);
 
   useEffect(() => {
-    stage?.setProbe(probe.report);
-  }, [stage, probe.report]);
+    stage?.setProbe(report);
+  }, [stage, report]);
 
   return (
     <div className="stage-slot">
       <div className="stage-slot__host" ref={host} />
       {!loadStage || failed ? <StagePlaceholder failed={failed} /> : null}
-      {stage && probe.loading ? <div className="stage-slot__badge">Probing…</div> : null}
-      {stage && probe.error ? <div className="stage-slot__badge is-error">{probe.error}</div> : null}
+      {stage ? <ProbeControl /> : null}
     </div>
   );
 }
@@ -97,7 +106,7 @@ function StagePlaceholder({ failed }: { failed: string | null }) {
           {model.layers.filter((l) => !l.container).map((layer) => (
             <button type="button" key={layer.path}
               className={`pipeline__layer${layer.path === selection ? " is-selected" : ""}`}
-              onClick={() => deps.dispatch({ type: "select", path: layer.path === selection ? null : layer.path })}>
+              onClick={() => deps.dispatch({ type: "select", path: layer.path === selection ? null : layer.path, by: "stage" })}>
               <span>{layer.path}</span>
               <span className="mono muted">{formatShape(layer.out)}</span>
             </button>

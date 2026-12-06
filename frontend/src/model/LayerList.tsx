@@ -1,6 +1,7 @@
 /** The model's layers in definition order: type, output shape, parameters; click to select. */
-import { useCallback, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, type KeyboardEvent } from "react";
 import { useDeps, useWb } from "../api/react";
+import { resolveSelection } from "../api/selection";
 import type { Layer } from "../api/types";
 import { formatShape } from "../editor/annotations";
 
@@ -14,8 +15,18 @@ export function formatCount(n: number | null | undefined): string {
 export function LayerList() {
   const deps = useDeps();
   const model = useWb((s) => s.model);
-  const selection = useWb((s) => s.selection);
-  const select = useCallback((path: string | null) => deps.dispatch({ type: "select", path }), [deps]);
+  const rawSelection = useWb((s) => s.selection);
+  // A pick inside a layer (a block member, "encoder.layers.3") highlights that layer here.
+  const selection = useWb((s) => resolveSelection(s.model, s.selection)?.layer ?? null);
+  const selectedBy = useWb((s) => s.selectedBy);
+  const list = useRef<HTMLUListElement>(null);
+  const select = useCallback((path: string | null) => deps.dispatch({ type: "select", path, by: "list" }), [deps]);
+
+  // Picked in the stage or the editor: bring the row into view (without taking focus).
+  useEffect(() => {
+    if (!selection || selectedBy === "list") return;
+    list.current?.querySelector(`[data-path="${CSS.escape(selection)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [selection, selectedBy]);
 
   if (!model) return <p className="muted pad">Waiting for the model…</p>;
   const layers = model.layers;
@@ -37,10 +48,11 @@ export function LayerList() {
         <span className="muted mono">{formatCount(model.total_params)} params</span>
       </div>
       {model.error ? <p className="layer-list__error">{model.error.message}</p> : null}
-      <ul role="listbox" aria-label="Layers" tabIndex={0} onKeyDown={onKey}>
+      <ul ref={list} role="listbox" aria-label="Layers" tabIndex={0} onKeyDown={onKey}>
         {layers.map((layer: Layer) => (
           <li
             key={layer.path}
+            data-path={layer.path}
             role="option"
             aria-selected={layer.path === selection}
             className={[
@@ -49,7 +61,7 @@ export function LayerList() {
               bad.has(layer.path) ? "is-mismatch" : "",
               layer.path.includes(".") ? "is-nested" : "",
             ].join(" ")}
-            onClick={() => select(layer.path === selection ? null : layer.path)}
+            onClick={() => select(layer.path === rawSelection ? null : layer.path)}
             title={layer.code}
           >
             <span className="layer-row__name">{layer.path}</span>

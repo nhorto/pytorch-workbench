@@ -898,12 +898,18 @@ function makeHud(container: HTMLElement) {
     if (key !== "fit") buttons.set(key, b);
     bar.appendChild(b);
   }
+  // One footer row, so the hint and the summary never overlap in a narrow panel: the hint
+  // gives way (ellipsis) and the summary wraps.
+  const foot = document.createElement("div");
+  foot.style.cssText = "position:absolute;left:10px;right:10px;bottom:8px;display:flex;align-items:flex-end;gap:16px;";
   const hint = document.createElement("div");
-  hint.style.cssText = "position:absolute;left:10px;bottom:8px;";
+  hint.style.cssText = "flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
   hint.textContent = "drag to orbit · right-drag to pan · scroll to zoom · click a block";
+  hint.title = hint.textContent;
   const sum = document.createElement("div");
-  sum.style.cssText = "position:absolute;right:10px;bottom:8px;text-align:right;max-width:60%;color:#a59d90;";
-  root.append(bar, hint, sum);
+  sum.style.cssText = "flex:0 1 auto;max-width:70%;text-align:right;color:#a59d90;";
+  foot.append(hint, sum);
+  root.append(bar, foot);
   container.appendChild(root);
   return api;
 }

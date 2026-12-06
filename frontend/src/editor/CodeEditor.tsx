@@ -15,7 +15,7 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { python } from "@codemirror/lang-python";
 import { bracketMatching, indentOnInput, indentUnit } from "@codemirror/language";
-import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
+import { Annotation, Compartment, EditorSelection, EditorState, Transaction } from "@codemirror/state";
 import {
   EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers,
 } from "@codemirror/view";
@@ -24,6 +24,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { saveText } from "../api/actions";
 import { changedLines, merge3, textChanges } from "../api/diff";
 import { useDeps, useWb } from "../api/react";
+import { resolveSelection, selectionAtLine } from "../api/selection";
 import type { ModelDescription, Version } from "../api/types";
 import { annotations, annotationsFor, clearFlash, flashLines, setAnnotations } from "./annotations";
 import { wbHighlight, wbTheme } from "./theme";
@@ -31,6 +32,7 @@ import { wbHighlight, wbTheme } from "./theme";
 const VIM_KEY = "wb.editor.vim";
 const DESCRIBE_DELAY = 500;
 const FLASH_MS = 1700;
+const CURSOR_SELECT_DELAY = 250;
 
 /** Marks transactions that apply the file's text (not the user's typing). */
 const fromFile = Annotation.define<boolean>();
@@ -84,6 +86,7 @@ export function CodeEditor({ className }: CodeEditorProps) {
   const model = useWb((s) => s.model);
   const modelVersion = useWb((s) => s.modelVersion);
   const selection = useWb((s) => s.selection);
+  const selectedBy = useWb((s) => s.selectedBy);
   const file = useWb((s) => s.file);
 
   const host = useRef<HTMLDivElement>(null);
@@ -93,7 +96,7 @@ export function CodeEditor({ className }: CodeEditorProps) {
   const remotePending = useRef(false);
   const describeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const selectingFromEditor = useRef(false);
+  const cursorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const vimCompartment = useMemo(() => new Compartment(), []);
 
   const [dirty, setDirty] = useState(false);
@@ -238,6 +241,29 @@ export function CodeEditor({ className }: CodeEditorProps) {
     }, DESCRIBE_DELAY);
   }, [deps, isDirty]);
 
+  const bufferDescRef = useRef(bufferDesc);
+  bufferDescRef.current = bufferDesc;
+
+  /**
+   * The cursor came to rest on a line: select the layer defined or called there, or "line:N"
+   * for an op in forward(). Debounced, so arrowing through the file does not drive the stage
+   * on every keystroke; it only dispatches to the store, so the editor keeps focus.
+   */
+  const scheduleCursorSelect = useCallback((line: number) => {
+    if (cursorTimer.current) clearTimeout(cursorTimer.current);
+    cursorTimer.current = setTimeout(() => {
+      cursorTimer.current = null;
+      const view = viewRef.current;
+      if (!view) return;
+      // Line numbers must match the text: the file's description, or the buffer's own.
+      const buffer = bufferDescRef.current;
+      const desc = !isDirty() ? deps.getState().model
+        : buffer && buffer.text === view.state.doc.toString() ? buffer.desc : null;
+      const path = selectionAtLine(desc, line);
+      if (path && path !== deps.getState().selection) deps.dispatch({ type: "select", path, by: "editor" });
+    }, CURSOR_SELECT_DELAY);
+  }, [deps, isDirty]);
+
   // Create the view once.
   useEffect(() => {
     if (!host.current) return undefined;
@@ -280,13 +306,7 @@ export function CodeEditor({ className }: CodeEditorProps) {
               const line = update.state.doc.lineAt(update.state.selection.main.head);
               setCursor({ line: line.number, col: update.state.selection.main.head - line.from + 1 });
               if (update.transactions.some((tr) => tr.isUserEvent("select") || tr.isUserEvent("input"))) {
-                const desc = deps.getState().model;
-                const layer = desc?.layers.find((l) => (line.number >= l.line && line.number <= l.end_line)
-                  || l.calls.includes(line.number));
-                if (layer && layer.path !== deps.getState().selection) {
-                  selectingFromEditor.current = true;
-                  deps.dispatch({ type: "select", path: layer.path });
-                }
+                scheduleCursorSelect(line.number);
               }
             }
           }),
@@ -299,6 +319,7 @@ export function CodeEditor({ className }: CodeEditorProps) {
     return () => {
       if (describeTimer.current) clearTimeout(describeTimer.current);
       if (flashTimer.current) clearTimeout(flashTimer.current);
+      if (cursorTimer.current) clearTimeout(cursorTimer.current);
       saveHandlers.delete(view);
       view.destroy();
       viewRef.current = null;
@@ -330,17 +351,18 @@ export function CodeEditor({ className }: CodeEditorProps) {
     view.dispatch({ effects: setAnnotations.of(annotationsFor(desc, view.state.doc, selection)) });
   }, [model, modelVersion, bufferDesc, selection, dirty, code]);
 
-  // A layer selected elsewhere: bring its definition into view.
+  // Selected in the stage or the list: bring its __init__ and forward() lines into view (as
+  // much as fits, the definition first). Only on a new selection, never on a model change, and
+  // without moving the cursor or taking focus.
   useEffect(() => {
     const view = viewRef.current;
-    if (selectingFromEditor.current) {
-      selectingFromEditor.current = false;
-      return;
-    }
-    const layer = selection ? model?.layers.find((l) => l.path === selection) : undefined;
-    if (!view || !layer || layer.line > view.state.doc.lines) return;
-    view.dispatch({ effects: EditorView.scrollIntoView(view.state.doc.line(layer.line).from, { y: "nearest", yMargin: 48 }) });
-  }, [selection, model]);
+    if (!view || selectedBy === "editor") return;
+    const lines = (resolveSelection(deps.getState().model, selection)?.lines ?? []).filter((n) => n <= view.state.doc.lines);
+    if (!lines.length) return;
+    const from = view.state.doc.line(Math.min(...lines)).from;
+    const to = view.state.doc.line(Math.max(...lines)).to;
+    view.dispatch({ effects: EditorView.scrollIntoView(EditorSelection.range(to, from), { y: "nearest", yMargin: 48 }) });
+  }, [selection, selectedBy, deps]);
 
   useEffect(() => {
     viewRef.current?.dispatch({ effects: vimCompartment.reconfigure(vimOn ? vim() : []) });
