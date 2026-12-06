@@ -2,6 +2,7 @@
 import asyncio
 import difflib
 import hmac
+import html
 import json
 import logging
 import secrets
@@ -26,6 +27,9 @@ from .train import TrainConfig
 log = logging.getLogger(__name__)
 DEBOUNCE = 0.15
 HEARTBEAT = 15.0  # seconds between SSE keep-alive comments
+# The built front end (`npm run build` in frontend/ writes it; not in git). Served at / when present.
+WEB = Path(__file__).resolve().parent / "web"
+TOKEN_PLACEHOLDER = "__WB_TOKEN__"  # replaced in index.html (and the debug page) with the session token
 EDITS = {"set": set_arg, "add": insert_layer, "remove": remove_layer, "rename": rename_layer,
          "move": move_layer}
 
@@ -403,8 +407,13 @@ def _sse(event: dict) -> str:
 
 
 def create_app(model_file="model.py", *, token=None, no_token=False, static=None,
-               class_name=None, input_shape=None, open_url=None, heartbeat=HEARTBEAT):
-    """Create an ASGI app for one model. Omitting the token generates a session token."""
+               class_name=None, input_shape=None, open_url=None, heartbeat=HEARTBEAT, web=None):
+    """Create an ASGI app for one model. Omitting the token generates a session token.
+
+    `/` serves the front end in `static` (--static), else the built app in `web` (default
+    src/wb/web/, written by `npm run build`), else the debug page, which is always at /debug.
+    The front end's index.html gets the token in place of `__WB_TOKEN__` (HTML-escaped; empty
+    with no_token)."""
     import anyio
     from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
     from fastapi.concurrency import run_in_threadpool
@@ -730,15 +739,34 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
                 group.start_soon(receive, group)
                 group.start_soon(send, group)
 
-    frontend = Path(static).resolve() if static is not None else Path(__file__).resolve().parents[2] / "frontend"
-    if static is not None or frontend.is_dir():
+    page_headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+
+    def debug_page():
+        token_json = json.dumps(token).replace("<", "\\u003c")
+        return HTMLResponse(DEBUG_PAGE.replace(TOKEN_PLACEHOLDER, token_json), headers=page_headers)
+
+    @app.get("/debug", response_class=HTMLResponse, include_in_schema=False)
+    async def debug():
+        return debug_page()
+
+    frontend = Path(static).resolve() if static is not None else Path(web or WEB).resolve()
+    index_file = frontend / "index.html"
+    if static is not None or index_file.is_file():
+        async def app_index():
+            # The built app learns the session token from index.html, as the debug page does.
+            try:
+                page = index_file.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return debug_page() if static is None else HTMLResponse("index.html not found", 404)
+            return HTMLResponse(page.replace(TOKEN_PLACEHOLDER, html.escape(token or "")), headers=page_headers)
+
+        app.add_api_route("/", app_index, methods=["GET"], include_in_schema=False)
+        app.add_api_route("/index.html", app_index, methods=["GET"], include_in_schema=False)
         app.mount("/", StaticFiles(directory=frontend, html=True), name="frontend")
     else:
         @app.get("/", response_class=HTMLResponse, include_in_schema=False)
         async def index():
-            token_json = json.dumps(token).replace("<", "\\u003c")
-            return HTMLResponse(DEBUG_PAGE.replace("__WB_TOKEN__", token_json),
-                                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+            return debug_page()
 
     return app
 

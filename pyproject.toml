@@ -22,5 +22,9 @@ wb = "wb.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# The built front end (`npm run build` in frontend/), when it has been built.
+wb = ["web/**"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
