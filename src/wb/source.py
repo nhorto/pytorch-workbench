@@ -18,6 +18,7 @@ from libcst.metadata import MetadataWrapper, PositionProvider
 from .errors import WorkbenchError  # noqa: F401  (re-exported)
 
 INPUT_COMMENT = re.compile(r"#\s*\w+\s*:\s*\[([\d\s,]+)\]")
+INPUT_DTYPE_COMMENT = re.compile(r"#\s*\w+\s*:\s*\[[\d\s,]+\]\s*([A-Za-z]\w*)")  # x: [16] long
 SHAPE_COMMENT = re.compile(r"^#(\s*)\[[\d\s,]*\](.*)$", re.S)
 
 
@@ -321,6 +322,29 @@ class Parsed:
                         return tuple(int(e.value.value, 0) for e in small.value.elements)
                     except (AttributeError, ValueError):
                         return None
+        return None
+
+    def input_dtype(self) -> str | None:
+        """The input's dtype name, for inputs that are not float (e.g. token ids).
+
+        From `def forward(self, x):  # x: [16] long`, or a module-level `INPUT_DTYPE = "long"`.
+        None means the default (float32).
+        """
+        if self.forward is not None:
+            comment = self.forward.body.header.comment
+            if comment is not None:
+                hit = INPUT_DTYPE_COMMENT.search(comment.value)
+                if hit:
+                    return hit.group(1)
+        for st in self.module.body:
+            if not isinstance(st, cst.SimpleStatementLine):
+                continue
+            for small in st.body:
+                if (isinstance(small, cst.Assign) and len(small.targets) == 1
+                        and isinstance(small.targets[0].target, cst.Name)
+                        and small.targets[0].target.value == "INPUT_DTYPE"
+                        and isinstance(small.value, cst.SimpleString)):
+                    return small.value.evaluated_value
         return None
 
     def forward_lines(self) -> list[cst.SimpleStatementLine]:

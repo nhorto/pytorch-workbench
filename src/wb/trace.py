@@ -110,8 +110,11 @@ class _Instrument(cst.CSTTransformer):
         body = list(updated.body)
         last = body[-1]
         if isinstance(last, cst.Return) and last.value is not None:
+            value = last.value
+            if isinstance(value, cst.Tuple) and not value.lpar:  # `return a, b` is one argument
+                value = value.with_changes(lpar=[cst.LeftParen()], rpar=[cst.RightParen()])
             wrapped = cst.Call(cst.Name("__wb_ret__"),
-                               [cst.Arg(cst.Integer(str(line))), cst.Arg(last.value)])
+                               [cst.Arg(cst.Integer(str(line))), cst.Arg(value)])
             body[-1] = last.with_changes(value=wrapped)
             return updated.with_changes(body=body)
         names = assigned_names(updated)
@@ -219,6 +222,23 @@ def resolve_input_shape(parsed: Parsed, input_shape=None) -> tuple[int, ...]:
     return shape
 
 
+def resolve_input_dtype(parsed: Parsed, dtype=None) -> torch.dtype:
+    """The input dtype: the argument, else `# x: [16] long` / INPUT_DTYPE, else float32.
+
+    Names are torch dtype names: "long" (int64, e.g. token ids for nn.Embedding), "int",
+    "float", "half", "bool", ...
+    """
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    name = dtype or parsed.input_dtype()
+    if not name:
+        return torch.float32
+    found = getattr(torch, str(name).removeprefix("torch."), None)
+    if not isinstance(found, torch.dtype):
+        raise WorkbenchError(f"unknown input dtype {name!r} (use a torch dtype name like long, int, float)")
+    return found
+
+
 def error_info(exc: BaseException, filename: str) -> dict:
     """{"line", "message"} for an exception, with the deepest line inside the user's file."""
     filename = os.path.abspath(filename)
@@ -253,6 +273,7 @@ def build_model(parsed: Parsed, filename: str, rec, ret, device: str | None = No
 def trace(parsed: Parsed, input_shape=None, filename: str = "model.py",
           tolerant: bool = True) -> TraceResult:
     shape = resolve_input_shape(parsed, input_shape)
+    dtype = resolve_input_dtype(parsed)
     res = TraceResult(input_shape=list(shape))
     filename = os.path.abspath(filename)
 
@@ -301,7 +322,7 @@ def trace(parsed: Parsed, input_shape=None, filename: str = "model.py",
 
     try:
         with torch.no_grad():
-            out = model(torch.empty((1, *shape), device="meta"))
+            out = model(torch.empty((1, *shape), device="meta", dtype=dtype))
         res.output_shape = shape_of(out)
     except Exception as exc:
         fail(exc)

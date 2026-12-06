@@ -59,6 +59,7 @@ health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). 
 | `src/wb/trace.py` | run on the meta device: per-line and per-layer shapes, params, size mismatches |
 | `src/wb/edits.py` | `set_arg`, `insert_layer`, `remove_layer`, `rename_layer` + ripple + comments |
 | `src/wb/describe.py` | everything a front end needs to draw the model, as JSON |
+| `src/wb/graph.py` | the dataflow graph (`describe()["graph"]`): nodes, edges, skip connections, groups, layout hints |
 | `src/wb/probe.py` | real forward pass on a probe input: capped, quantized activations + kernels |
 | `src/wb/probe_html.py`, `probe_cli.py` | the static HTML check page and the `wb probe` command |
 | `src/wb/cli.py` | the `wb` command |
@@ -71,6 +72,8 @@ health stats over all its values (mean, std, min, max, fraction zero, NaN/inf). 
   and `nn.ModuleList([...])` (named `features.0`, `features.1`, ...).
 - The input shape comes from `def forward(self, x):  # x: [1, 28, 28]`, a module-level
   `INPUT_SHAPE = (1, 28, 28)`, or `--input 1,28,28`. The batch dimension is not included.
+- Inputs that aren't float (token ids for `nn.Embedding`) name their dtype after the shape,
+  `# x: [16] long`, or with a module-level `INPUT_DTYPE = "long"`.
 - Running `inspect` or an edit executes the model file (like `python model.py` would, but with
   `__name__` not set to `"__main__"`). Only use it on code you trust.
 

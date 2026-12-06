@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 
+from .graph import FORMAT as GRAPH_FORMAT, graph_of
 from .source import Parsed, WorkbenchError, nn_params
 from .trace import trace
 
@@ -69,6 +70,12 @@ def describe(code: str, class_name: str | None = None, input_shape=None,
         text = raw[: raw.rfind(c.value)] if c is not None and c.value in raw else raw
         forward.append({"line": line, "code": text.strip(), "shape": t.line_shapes.get(line)})
 
+    try:  # the dataflow graph (graph.py); never let it break the rest of describe()
+        graph = graph_of(p, input_shape, filename)
+    except Exception as exc:
+        graph = {"format": GRAPH_FORMAT, "nodes": [], "edges": [], "groups": [],
+                 "error": {"line": None, "message": f"{type(exc).__name__}: {exc}"}}
+
     return {
         "class": p.class_name,
         "class_line": p.line(p.cls.name),
@@ -80,4 +87,5 @@ def describe(code: str, class_name: str | None = None, input_shape=None,
         "forward": forward,
         "mismatches": mismatches,
         "error": error and {"line": error["line"], "message": error["message"]},
+        "graph": graph,
     }

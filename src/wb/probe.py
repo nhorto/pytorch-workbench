@@ -34,7 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .source import Parsed, WorkbenchError
-from .trace import assigned_names, build_model, error_info, resolve_input_shape
+from .trace import assigned_names, build_model, error_info, resolve_input_dtype, resolve_input_shape
 
 FORMAT = "wb.probe/1"
 MNIST_MEAN, MNIST_STD = 0.1307, 0.3081
@@ -336,12 +336,14 @@ def _load_image(path: str, chw: tuple[int, int, int]) -> tuple[np.ndarray, list[
 
 def make_input(shape, *, digit: int | None = None, image: str | os.PathLike | None = None,
                sample: torch.Tensor | np.ndarray | None = None, sample_note: str | None = None,
-               seed: int = 0, normalize="auto", dtype=torch.float32) -> tuple[torch.Tensor, dict]:
+               seed: int = 0, normalize="auto", dtype=torch.float32,
+               high: int = 2) -> tuple[torch.Tensor, dict]:
     """The probe input with a batch dim of 1, and a dict saying where it came from.
 
     Precedence: `sample` (a model-ready tensor, e.g. a real dataset sample; used as is),
     then `image` (.png/.jpg/... resized to fit, or a model-ready .npy), then a synthetic
     `digit` (default 7) for image-shaped inputs, else Gaussian noise from `seed`.
+    An integer `dtype` (token ids) gets seeded random integers in [0, high) instead.
     """
     shape = tuple(int(d) for d in shape)
     info: dict = {"notes": []}
@@ -362,6 +364,12 @@ def make_input(shape, *, digit: int | None = None, image: str | os.PathLike | No
         if sample_note:
             info["notes"].append(sample_note)
         return x[None], info
+
+    if image is None and not (dtype.is_floating_point or dtype.is_complex):
+        g = torch.Generator().manual_seed(seed)
+        info.update(source="tokens", normalize="none")
+        info["notes"].append(f"seeded random integers in [0, {high}) (seed {seed})")
+        return torch.randint(0, max(int(high), 1), (1, *shape), generator=g).to(dtype), info
 
     chw = _image_like(shape)
     if image is not None:
@@ -557,8 +565,12 @@ def probe(code: str, *, class_name: str | None = None, input_shape=None, filenam
     t = lap("weights", t)
 
     pdtype = next((q.dtype for q in model.parameters() if q.is_floating_point()), torch.float32)
+    idtype = resolve_input_dtype(p)
+    if not idtype.is_floating_point:  # token ids: keep them below the smallest vocabulary
+        pdtype = idtype
+    vocab = [m.num_embeddings for m in model.modules() if isinstance(m, (nn.Embedding, nn.EmbeddingBag))]
     x, info = make_input(shape, digit=digit, image=image, sample=sample, sample_note=sample_note,
-                         seed=seed, normalize=normalize, dtype=pdtype)
+                         seed=seed, normalize=normalize, dtype=pdtype, high=min(vocab or [2]))
     t = lap("input", t)
 
     # ---- hooks

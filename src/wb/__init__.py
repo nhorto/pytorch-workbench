@@ -9,6 +9,7 @@ import importlib
 # Everything is imported on first use, so `import wb` (and the CLI) don't pay for torch up front.
 _EXPORTS = {
     "describe": ".describe",
+    "build_graph": ".graph",
     "EditResult": ".edits", "Note": ".edits", "insert_layer": ".edits", "remove_layer": ".edits",
     "rename_layer": ".edits", "set_arg": ".edits",
     "Parsed": ".source", "WorkbenchError": ".errors",
