@@ -5,13 +5,14 @@
  */
 import { RangeSetBuilder, StateEffect, StateField, type Extension, type Text } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
+import { resolveSelection } from "../api/selection";
 import type { ModelDescription, Shape } from "../api/types";
 
 export interface Hint {
   line: number;
   text: string;
-  /** The line's own shape comment already says the same thing. */
-  same: boolean;
+  /** The line's own shape comment says something else: the comment is out of date. */
+  stale: string | null;
 }
 
 export interface LineMark {
@@ -35,7 +36,21 @@ export function formatShape(shape: Shape | Shape[] | null | undefined): string {
   return `[${(shape as Shape).join(", ")}]`;
 }
 
-/** What the editor should show for a description of the text in `doc`. Pure. */
+const SHAPE_COMMENT = /#\s*(\[[\d\s,[\]]*\](?:\s*,\s*\[[\d\s,[\]]*\])*)/;
+
+/** The shape a line's comment states ("# [16, 28, 28]"), or null when it has none. */
+export function shapeComment(line: string): string | null {
+  const hash = line.indexOf("#");
+  if (hash < 0) return null;
+  const m = SHAPE_COMMENT.exec(line.slice(hash));
+  return m ? m[1]!.replace(/\s+/g, "") : null;
+}
+
+/**
+ * What the editor should show for a description of the text in `doc`. Pure.
+ * A forward() line gets a shape hint only when it has no shape comment of its own, or when
+ * its comment disagrees with the trace (then the hint is marked stale).
+ */
 export function annotationsFor(desc: ModelDescription | null, doc: Text | string, selected: string | null): Annotations {
   if (!desc) return emptyAnnotations;
   const lines = typeof doc === "string" ? doc.split("\n") : null;
@@ -47,8 +62,9 @@ export function annotationsFor(desc: ModelDescription | null, doc: Text | string
   for (const row of desc.forward ?? []) {
     if (!valid(row.line) || !row.shape) continue;
     const text = formatShape(row.shape);
-    const comment = lineText(row.line).split("#").slice(1).join("#").replace(/\s+/g, "");
-    hints.push({ line: row.line, text, same: comment === text.replace(/\s+/g, "") });
+    const comment = shapeComment(lineText(row.line));
+    if (comment === text.replace(/\s+/g, "")) continue; // the comment already says it
+    hints.push({ line: row.line, text, stale: comment });
   }
   const marks: LineMark[] = [];
   for (const m of desc.mismatches ?? []) {
@@ -57,12 +73,7 @@ export function annotationsFor(desc: ModelDescription | null, doc: Text | string
   if (desc.error && valid(desc.error.line) && !marks.some((m) => m.line === desc.error!.line)) {
     marks.push({ line: desc.error.line, kind: "error", message: desc.error.message });
   }
-  const sel: number[] = [];
-  const layer = selected ? desc.layers.find((l) => l.path === selected) : undefined;
-  if (layer) {
-    for (let n = layer.line; n <= (layer.end_line ?? layer.line); n++) if (valid(n)) sel.push(n);
-    for (const n of layer.calls ?? []) if (valid(n) && !sel.includes(n)) sel.push(n);
-  }
+  const sel = (resolveSelection(desc, selected)?.lines ?? []).filter(valid);
   return { hints, marks, selected: sel };
 }
 
@@ -102,8 +113,10 @@ function build(doc: Text, a: Annotations): DecorationSet {
   }
   for (const h of a.hints) {
     if (h.line > doc.lines) continue;
-    const widget = new TextWidget(h.text, h.same ? "cm-wb-hint cm-wb-hint-same" : "cm-wb-hint",
-      h.same ? "shape (matches the comment)" : "shape from the meta-device trace");
+    const widget = h.stale
+      ? new TextWidget(`now ${h.text}`, "cm-wb-hint cm-wb-hint-stale",
+        `The comment says ${h.stale}, but the trace gives ${h.text}: the comment is out of date.`)
+      : new TextWidget(h.text, "cm-wb-hint", "Shape from the meta-device trace");
     items.push({ from: doc.line(h.line).to, deco: Decoration.widget({ widget, side: 1 }), order: 1 });
   }
   for (const m of a.marks) {
@@ -158,7 +171,12 @@ const annotationTheme = EditorView.baseTheme({
     borderRadius: "3px",
     backgroundColor: "rgba(95, 212, 196, 0.08)",
   },
-  ".cm-wb-hint-same": { opacity: "0.45", backgroundColor: "transparent" },
+  ".cm-wb-hint-stale": {
+    color: "#eb8423",
+    backgroundColor: "rgba(235, 132, 35, 0.1)",
+    textDecoration: "none",
+    boxShadow: "inset 0 -1px 0 rgba(235, 132, 35, 0.6)",
+  },
   ".cm-wb-message": { marginLeft: "1.5em", fontSize: "0.9em", fontFamily: "var(--font-ui)" },
   ".cm-wb-message-error": { color: "#ff6b5e" },
   ".cm-wb-message-mismatch": { color: "#eb8423" },

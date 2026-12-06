@@ -154,13 +154,19 @@ export async function refreshRuns({ client, dispatch }: Deps): Promise<void> {
 }
 
 /** Probes the model as it is now (GET /api/probe) and keeps the report in the store. */
-export async function loadProbe({ client, dispatch, getState }: Deps, query: ProbeQuery = {}): Promise<void> {
+export async function loadProbe({ client, dispatch, getState }: Deps, query: ProbeQuery = getState().probe.query,
+  signal?: AbortSignal): Promise<void> {
   const version = getState().version;
   dispatch({ type: "probe", probe: { loading: true, error: null } });
   try {
-    const report = await client.probe(query);
-    dispatch({ type: "probe", probe: { report, version, loading: false, error: report.error?.message ?? null } });
+    const report = await client.probe(query, signal);
+    if (signal?.aborted) return;
+    // A model that fails part-way still has the tensors up to the failure; one that fails to
+    // build has none, and the stage falls back to shapes only.
+    const usable = report.tensors && Object.keys(report.tensors).length ? report : null;
+    dispatch({ type: "probe", probe: { report: usable, version, loading: false, error: report.error?.message ?? null } });
   } catch (error) {
-    dispatch({ type: "probe", probe: { loading: false, error: (error as Error).message } });
+    if (signal?.aborted) return; // replaced by a newer probe, which owns the loading state
+    dispatch({ type: "probe", probe: { report: null, version, loading: false, error: (error as Error).message } });
   }
 }

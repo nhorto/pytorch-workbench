@@ -5,7 +5,7 @@ code editor, and a layer list and inspector that drive the typed edits. `App.tsx
 shell to show these pieces working. It is scaffolding, not the final layout. The layout
 concepts (Stage, Chain, Engine, Notebook, Graph) can each be built from the same parts.
 
-![The foundation shell](docs/foundation.png)
+![The shell with the 3D stage, conv2 picked in the stage](docs/app-select-conv2.png)
 
 ## Build
 
@@ -62,8 +62,10 @@ npm run typecheck
 | `src/api/react.tsx` | `<WbProvider>`, `useWb(selector)`, `useDeps()`, `useLive()` |
 | `src/editor/` | `CodeEditor` (CodeMirror 6, Python, Vim toggle), theme, shape-hint/error/selection decorations |
 | `src/model/` | `LayerList`, `Inspector`, `EditPreview` (dry run: notes, ripple, diff), `HistoryPanel`, `useEditFlow` |
-| `src/shell/` | `Header`, `StageSlot` and the stage contract |
-| `src/stage/` | The 3D feature-map stage. It is built separately, not in this package |
+| `src/api/selection.ts` | What a selection means in the code, and what the cursor line selects |
+| `src/api/probeScheduler.ts` | Debounced, cancellable probing |
+| `src/shell/` | `Header`, `StageSlot`, `ProbeControl` and the stage contract |
+| `src/stage/` | The 3D feature-map stage (three.js), behind `createStage()` |
 | `src/styles/tokens.css` | The shared palette and fonts as CSS variables |
 
 ### Versions and conflicts
@@ -89,6 +91,9 @@ A stale write gets a 409, and each workflow handles it in its own way:
     history with "Saved model code" rows.
 - **Shape hints keep up while you type.** The unsaved buffer is described with
   `POST /api/describe`, which never writes the file.
+  - A `forward()` line gets a hint only when it has no `# [16, 28, 28]` shape comment.
+  - When the comment disagrees with the trace, the hint reads `now [64, 12, 12]` in orange,
+    marking the comment as stale.
 - **Outside changes keep your place.** A change from a GUI edit, Neovim or another client is
   applied as a minimal diff: a line diff, trimmed to the characters that changed.
   - The cursor, selection, scroll position and local undo stack all stay where they were.
@@ -117,13 +122,39 @@ the slot shows a placeholder with the model's layer pipeline.
 
 When the stage is present, `StageSlot` does the following:
 
-1. Mounts it once.
-2. Calls `resize()` from a `ResizeObserver`.
+1. Mounts it once and disposes it on unmount.
+2. Calls `resize()` from a `ResizeObserver`, so it follows its panel.
 3. Passes every new description to `setModel`.
-4. Runs `GET /api/probe?digit=7` 400 ms after the file settles on a new version, and passes the
-   report to `setProbe`.
-5. Wires selection both ways. `onSelect` sets the store's selection, which the layer list,
-   inspector and editor follow. A selection made anywhere else reaches the stage through
-   `select()`.
+4. Probes. `ProbeScheduler` (`src/api/probeScheduler.ts`) runs `GET /api/probe` 400 ms after
+   the file settles on a new version or the probe input changes. A newer probe aborts the one in
+   flight, and the report goes to `setProbe`.
+   - If the model fails part-way, the tensors up to the failure are still shown.
+   - If there is nothing to show, `setProbe(null)` keeps the shapes-only view.
+   - Either way the error appears quietly in the probe control.
+5. Shows `ProbeControl` (top left of the stage). It picks a synthetic digit 0 to 9, or a dataset
+   sample (`mnist`, `fashion-mnist` or `fake`, plus a split and an index, sent as
+   `sample=fake:val:2`). It shows "probing…", the label and prediction, or the error.
+
+### Selection
+
+The store holds one selection, in the stage's vocabulary, plus who made it (`selectedBy`):
+
+| selection | meaning |
+|---|---|
+| a layer path, `conv2` | the layer |
+| a block path, `block1` | a user-defined module |
+| something inside a layer, `encoder.layers.3.linear1` | belongs to its nearest listed layer |
+| `line:16` | an op on that `forward()` line that is not a layer, such as `F.max_pool2d` |
+
+`src/api/selection.ts` maps a selection to source lines (`resolveSelection`). It also maps a
+cursor line back to a selection (`selectionAtLine`).
+
+- **A click in the stage** selects the layer in the list. The editor highlights and scrolls to
+  its `__init__` line and its `forward()` call. `line:N` highlights that one line.
+- **Moving the editor cursor** onto a layer's definition or call selects it. A plain op line
+  selects `line:N`. This is debounced by 250 ms, and it only updates the store, so the editor
+  keeps focus.
+- **No echoes.** Each view skips a selection it made itself: the stage is not re-framed on its
+  own click, and the editor does not scroll on its own cursor move.
 
 The TypeScript types are in `src/shell/stageContract.ts`.

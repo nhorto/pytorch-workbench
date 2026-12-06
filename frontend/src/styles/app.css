@@ -311,3 +311,45 @@ input::placeholder { color: var(--fg-4); }
 .diff__text { overflow: hidden; text-overflow: ellipsis; }
 .diff__gap { color: var(--fg-4); padding: 1px 8px; background: var(--panel); }
 .preview__foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
+
+/* ---- probe input (over the stage, top left; the stage's own view buttons are top right) */
+.probe-control {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: min(330px, calc(100% - 200px));
+  padding: 6px 8px;
+  background: rgba(14, 13, 12, 0.82);
+  border: 1px solid #2a2724;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--fg-2);
+  z-index: 1;
+}
+.probe-control__row { display: flex; align-items: center; gap: 8px; min-height: 16px; }
+.probe-control__title { font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--fg-3); }
+.segmented { display: inline-flex; border: 1px solid var(--line-2); border-radius: 4px; overflow: hidden; }
+.segmented button, .probe-control__digits button {
+  background: transparent;
+  border: 0;
+  padding: 1px 8px;
+  font-size: 11px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.segmented button[aria-checked="true"], .probe-control__digits button[aria-checked="true"] {
+  color: var(--look);
+  background: rgba(255, 211, 90, 0.08);
+}
+.probe-control__digits { display: flex; flex-wrap: wrap; gap: 1px; }
+.probe-control__digits button { font-family: var(--font-code); padding: 1px 6px; border-radius: 3px; }
+.probe-control__digits button:hover, .segmented button:hover { color: var(--fg); }
+.probe-control__sample { display: flex; gap: 4px; align-items: center; }
+.probe-control__sample select, .probe-control__sample input { font-size: 11px; padding: 1px 4px; }
+.probe-control__sample input { width: 5.5em; }
+.probe-control__status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-3); }
+.probe-control__status.is-busy { color: var(--look); }
+.probe-control__status.is-error { color: #c2826f; }

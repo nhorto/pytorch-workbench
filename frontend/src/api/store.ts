@@ -4,9 +4,13 @@
  */
 import type { ConnectionInfo } from "./live";
 import type {
-  HistoryEntry, MetricRow, ModelDescription, ModelMessage, ModelResponse, ProbeReport, RunRow,
-  RunStatus, Version,
+  HistoryEntry, MetricRow, ModelDescription, ModelMessage, ModelResponse, ProbeQuery, ProbeReport,
+  RunRow, RunStatus, Version,
 } from "./types";
+import { selectionSurvives } from "./selection";
+
+/** Who made the current selection, so each view can skip echoing its own pick back. */
+export type SelectionSource = "stage" | "list" | "editor" | "other";
 
 /** At most this many metric rows are kept per run (the oldest are dropped). */
 export const METRIC_ROWS_KEPT = 5000;
@@ -27,6 +31,8 @@ export interface Notice {
 }
 
 export interface ProbeState {
+  /** What to feed the model: a synthetic digit, or a dataset sample ("mnist:123", "fake:val:2"). */
+  query: ProbeQuery;
   report: ProbeReport | null;
   /** The file version the report was made from. */
   version: Version | null;
@@ -52,7 +58,9 @@ export interface WbState {
   history: HistoryEntry[];
   runs: Record<string, Partial<RunRow> & { name: string; status: RunStatus }>;
   metrics: Record<string, MetricRow[]>;
+  /** A layer path, a block path, or "line:N" (see selection.ts). */
   selection: string | null;
+  selectedBy: SelectionSource;
   probe: ProbeState;
   notice: Notice | null;
 }
@@ -69,7 +77,7 @@ export type Action =
   | { type: "runs"; runs: RunRow[] }
   | { type: "runStatus"; run: string; status: RunStatus }
   | { type: "metrics"; run: string; rows: MetricRow[]; replace?: boolean }
-  | { type: "select"; path: string | null }
+  | { type: "select"; path: string | null; by?: SelectionSource }
   | { type: "probe"; probe: Partial<ProbeState> }
   | { type: "notice"; kind: Notice["kind"]; text: string }
   | { type: "clearNotice" };
@@ -87,7 +95,8 @@ export const initialState: WbState = {
   runs: {},
   metrics: {},
   selection: null,
-  probe: { report: null, version: null, loading: false, error: null },
+  selectedBy: "other",
+  probe: { query: { digit: 7 }, report: null, version: null, loading: false, error: null },
   notice: null,
 };
 
@@ -103,7 +112,7 @@ function withCode(state: WbState, code: string, version: Version, source: string
 }
 
 function keepSelection(selection: string | null, model: ModelDescription): string | null {
-  return selection && model.layers.some((layer) => layer.path === selection) ? selection : null;
+  return selectionSurvives(model, selection);
 }
 
 export function reducer(state: WbState, action: Action): WbState {
@@ -171,7 +180,9 @@ export function reducer(state: WbState, action: Action): WbState {
       };
     }
     case "select":
-      return state.selection === action.path ? state : { ...state, selection: action.path };
+      return state.selection === action.path
+        ? state
+        : { ...state, selection: action.path, selectedBy: action.by ?? "other" };
     case "probe":
       return { ...state, probe: { ...state.probe, ...action.probe } };
     case "notice":

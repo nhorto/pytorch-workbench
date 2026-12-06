@@ -78,7 +78,8 @@ export class WbClient {
     return `${this.base}/api/${path}${search ? `?${search}` : ""}`;
   }
 
-  async request<T>(method: "GET" | "POST", path: string, body?: unknown, query?: Query): Promise<T> {
+  async request<T>(method: "GET" | "POST", path: string, body?: unknown, query?: Query,
+    signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.token) headers["X-WB-Token"] = this.token;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -89,8 +90,10 @@ export class WbClient {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
+        signal,
       });
     } catch (error) {
+      if (signal?.aborted) throw error; // the caller cancelled: an AbortError, not a network problem
       throw new ApiError(0, `cannot reach wb serve (${(error as Error).message})`);
     }
     let data: unknown = null;
@@ -180,8 +183,9 @@ export class WbClient {
 
   // ---- probe
 
-  probe(query: ProbeQuery = {}): Promise<ProbeReport> {
-    return this.request("GET", "probe", undefined, query as Query);
+  /** GET /api/probe. Pass a signal to cancel a probe that a newer one replaces. */
+  probe(query: ProbeQuery = {}, signal?: AbortSignal): Promise<ProbeReport> {
+    return this.request("GET", "probe", undefined, query as Query, signal);
   }
 
   // ---- live

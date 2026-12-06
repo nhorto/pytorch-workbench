@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import type { EditIntent } from "../api/actions";
 import { useWb } from "../api/react";
+import { resolveSelection } from "../api/selection";
 import type { Layer, ModelDescription } from "../api/types";
 import { formatShape } from "../editor/annotations";
 import { LAYER_CATALOG } from "./catalog";
@@ -20,8 +21,22 @@ export interface InspectorProps {
 export function Inspector({ onPropose, busy }: InspectorProps) {
   const model = useWb((s) => s.model);
   const selection = useWb((s) => s.selection);
-  const layer = selection ? model?.layers.find((l) => l.path === selection) : undefined;
   if (!model) return null;
+  const target = resolveSelection(model, selection);
+  const layer = target?.layer ? model.layers.find((l) => l.path === target.layer) : undefined;
+  if (target?.line) {
+    const row = model.forward.find((f) => f.line === target.line);
+    return (
+      <div className="inspector">
+        <header className="inspector__head">
+          <div><span className="inspector__name">line {target.line}</span><span className="inspector__type">forward()</span></div>
+          <code className="mono small">{row?.code}</code>
+          <div className="muted mono small">output {formatShape(row?.shape) || "?"}</div>
+        </header>
+        <p className="muted small">An operation in forward(), not a layer: edit it in the code.</p>
+      </div>
+    );
+  }
   if (!layer) {
     return <p className="muted pad">Select a layer to edit its arguments, rename, move or remove it, or add one after it.</p>;
   }
