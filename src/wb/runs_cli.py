@@ -1,14 +1,15 @@
-"""`wb train`, `wb runs`, `wb show`, `wb compare`, `wb restore`, `wb stop`, `wb delete`.
+"""`wb train`, `wb runs`, `wb show`, `wb report`, `wb compare`, `wb restore`, `wb stop`, `wb delete`.
 
     wb train --max-steps 900                 # train ./model.py on MNIST, recorded in ./runs/
     wb runs                                  # table of runs, with what changed in the code
     wb show calm-otter                       # config, metrics, checkpoints
+    wb report calm-otter                     # export an offline HTML report
     wb compare calm-otter brisk-heron        # config diff, code diff, metrics side by side
     wb restore calm-otter@400                # code + weights back (the current file is backed up)
     wb stop calm-otter                       # ask a running run to stop (it saves a checkpoint)
     wb delete slow-newt --yes
 
-Runs live in runs/ next to the model file (-f), or in --runs DIR. All commands take --json.
+Runs live in runs/ next to the model file (-f), or in --runs DIR.
 """
 from __future__ import annotations
 
@@ -66,6 +67,12 @@ def register(sub, common: argparse.ArgumentParser) -> None:
     s = sub.add_parser("show", parents=parents, help="details of one run")
     s.add_argument("run", help="run name (or a unique prefix, or 'latest')")
     s.set_defaults(func=_guard(cmd_show))
+
+    h = sub.add_parser("report", parents=[store], help="export one run as a self-contained HTML file")
+    h.add_argument("run", help="run name (or a unique prefix, or 'latest')")
+    h.add_argument("-f", "--file", default="model.py", help="model file used to locate runs/ (default: model.py)")
+    h.add_argument("--html", metavar="OUT", type=Path, help="output file (default: runs/<name>/report.html)")
+    h.set_defaults(func=_guard(cmd_report))
 
     c = sub.add_parser("compare", parents=parents, help="compare two runs: config, code, metrics")
     c.add_argument("a")
@@ -342,6 +349,33 @@ def cmd_show(args) -> int:
         print("\n".join("  " + l for l in _table(t, right={0, 1, 2, 3})))
     else:
         print("checkpoints  none")
+    return 0
+
+
+def cmd_report(args) -> int:
+    from tempfile import NamedTemporaryFile
+
+    from .report import build_report
+
+    store = _store(args)
+    run, step = store.resolve(args.run)
+    if step is not None:
+        raise WorkbenchError("report takes a run name without @STEP")
+    path = args.html if args.html is not None else run.dir / "report.html"
+    temporary = None
+    try:
+        page = build_report(run, store)
+        with NamedTemporaryFile(mode="w", dir=path.parent, suffix=".wb-tmp", delete=False,
+                                encoding="utf-8", newline="\n") as stream:
+            temporary = Path(stream.name)
+            stream.write(page)
+        temporary.replace(path)
+    except OSError as exc:
+        raise WorkbenchError(f"cannot export report to {path}: {exc}") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(path)
     return 0
 
 
