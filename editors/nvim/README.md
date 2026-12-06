@@ -5,9 +5,12 @@ the plugin sends the **buffer text** to the `wb` engine (`--stdin`, it never wri
 draws what comes back, and puts edits into the buffer as small, undoable changes. You save.
 
 ```
-        self.conv2 = nn.Conv2d(16, 32, kernel_size=3)   [16, 14, 14] → [32, 12, 12]  4,640 params
-        ...
-        x = self.dropout(x)                             → [1152]
+        self.conv1 = nn.Conv2d(1, 16, kernel_size=3, padding=1)  [1, 28, 28] → [16, 28, 28]  160 params
+        self.conv2 = nn.Conv2d(16, 32, kernel_size=3)            [16, 14, 14] → [32, 12, 12]  4,640 params
+    ...
+        x = torch.flatten(x, 1)    # [1152]
+        x = self.dropout(x)        → [1152]
+        x = self.fc1(x)            # [10]
 ```
 
 Needs Neovim 0.10+ and a working `wb` (see the repo README; torch CPU is enough). No Python
@@ -78,12 +81,10 @@ the ones written), the current value, torch.nn types and `--after`/`--arg` names
 Edits are applied as **minimal line hunks** (`vim.diff`, bottom-up `nvim_buf_set_lines`) in a
 single undo step: `u` reverts the whole edit, including the ripple and the refreshed shape
 comments, and the cursor and marks elsewhere stay put. The changed lines flash for 1.5 s
-and the notes come up as one notification:
+and the notes come up as one one-line notification:
 
 ```
-wb: conv2.out_channels: 32 → 64
-ripple fc1.in_features: 32 * 6 * 6 → 64 * 6 * 6  (its input is now [2304])
-3 shape comments updated
+wb: conv2.out_channels: 32 → 64; ripple fc1.in_features: 32 * 6 * 6 → 64 * 6 * 6; 3 shape comments updated
 ```
 
 If you type while an edit is running, the edit is not applied (run it again).

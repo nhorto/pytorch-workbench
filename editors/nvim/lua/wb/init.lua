@@ -161,17 +161,18 @@ function M.format_notes(notes)
       shapes = shapes + 1
     elseif n.kind == "edit" then
       table.insert(parts, n.text)
-    else
-      if n.kind == "warning" then
-        level = vim.log.levels.WARN
-      end
-      table.insert(parts, n.kind .. " " .. n.text)
+    elseif n.kind == "warning" then
+      level = vim.log.levels.WARN
+      table.insert(parts, "warning " .. n.text)
+    else -- ripple: "fc1.in_features: 32 * 6 * 6 → 64 * 6 * 6", without the "(its input ...)" tail
+      table.insert(parts, n.kind .. " " .. (n.text:gsub("%s+%b()%s*$", "")))
     end
   end
   if shapes > 0 then
     table.insert(parts, ("%d shape comment%s updated"):format(shapes, shapes == 1 and "" or "s"))
   end
-  return "wb: " .. table.concat(parts, "\n"), level
+  -- One line: a multi-line message would stop at a hit-enter prompt with the default notify.
+  return "wb: " .. table.concat(parts, "; "), level
 end
 
 --- Apply new code to a buffer (minimal hunks, one undo step) and flash the changed lines.

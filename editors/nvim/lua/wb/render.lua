@@ -68,18 +68,43 @@ local function layer_hint(l)
   return table.concat(parts, "  ")
 end
 
+local width = vim.fn.strdisplaywidth
+
+--- Spaces that put end-of-line virtual text at display column `target` (0 if past it).
+local function pad(line, target)
+  return math.max(0, target - width(line) - 1)
+end
+
 --- What to draw, as plain data (also what the tests look at).
---- Returns { [line] = { text, hl } } for virtual text and a list of diagnostics.
+--- Returns { [line] = { text, hl, pad } } for virtual text and a list of diagnostics.
 function M.plan(d, lines)
   local vt = {}
   local o = config.options
   if o.virtual_text then
+    -- Line the shapes up with the "# [..]" comments already there, or just past the longest line.
+    local target
     for _, f in ipairs(d.forward or {}) do
-      if f.shape ~= nil and lines[f.line] then
+      local line = lines[f.line]
+      local c = line and line:find("#%s*[%[(]")
+      if c then
+        target = math.max(target or 0, width(line:sub(1, c - 1)))
+      end
+    end
+    if not target then
+      target = 0
+      for _, f in ipairs(d.forward or {}) do
+        if lines[f.line] then
+          target = math.max(target, width(lines[f.line]) + 2)
+        end
+      end
+    end
+    for _, f in ipairs(d.forward or {}) do
+      local line = lines[f.line]
+      if f.shape ~= nil and line then
         local want = M.shape(f.shape)
-        local have = M.comment_shape(lines[f.line])
+        local have = M.comment_shape(line)
         if have ~= squash(want) then
-          vt[f.line] = { o.arrow .. " " .. want, have and "WbShapeStale" or "WbShape" }
+          vt[f.line] = { o.arrow .. " " .. want, have and "WbShapeStale" or "WbShape", pad(line, target) }
         end
       end
     end
@@ -91,6 +116,13 @@ function M.plan(d, lines)
       if hint ~= "" and l.line then
         by_line[l.line] = by_line[l.line] or {}
         table.insert(by_line[l.line], { l.path, hint })
+      end
+    end
+    local target = 0
+    for line in pairs(by_line) do
+      local w = lines[line] and width(lines[line]) or 0
+      if w <= 98 then
+        target = math.max(target, w + 2)
       end
     end
     for line, items in pairs(by_line) do
@@ -105,7 +137,7 @@ function M.plan(d, lines)
           end
           text = table.concat(parts, " │ ")
         end
-        vt[line] = { text, "WbLayer" }
+        vt[line] = { text, "WbLayer", pad(lines[line], target) }
       end
     end
   end
@@ -157,7 +189,7 @@ function M.draw(buf, d)
   vim.api.nvim_buf_clear_namespace(buf, M.ns_vt, 0, -1)
   for line, v in pairs(vt) do
     vim.api.nvim_buf_set_extmark(buf, M.ns_vt, line - 1, 0, {
-      virt_text = { { v[1], v[2] } },
+      virt_text = { { (" "):rep(v[3] or 0), "" }, { v[1], v[2] } },
       virt_text_pos = "eol",
       hl_mode = "combine",
       priority = 90,

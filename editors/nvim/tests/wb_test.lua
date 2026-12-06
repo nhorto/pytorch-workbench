@@ -79,7 +79,7 @@ local function vtext(buf)
   local out = {}
   for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, render.ns_vt, 0, -1, { details = true })) do
     local vt = m[4].virt_text
-    out[m[2] + 1] = { vt[1][1], vt[1][2] }
+    out[m[2] + 1] = { vt[#vt][1], vt[#vt][2] }
   end
   return out
 end
@@ -162,9 +162,8 @@ test(":Wb set applies the CLI's code as one undo step; marks and cursor stay", f
   eq(vim.api.nvim_win_get_cursor(0), { 21, 8 }, "cursor")
   eq(vim.bo[buf].modified, true)
   eq(read(vim.api.nvim_buf_get_name(buf)), orig, "file on disk untouched")
-  ok(notified("conv2.out_channels: 32 → 64", vim.log.levels.INFO), "edit note")
-  ok(notified("ripple fc1.in_features: 32 * 6 * 6 → 64 * 6 * 6"), "ripple note")
-  ok(notified("3 shape comments updated"), "shape count")
+  ok(notified("wb: conv2.out_channels: 32 → 64; ripple fc1.in_features: 32 * 6 * 6 → 64 * 6 * 6; "
+    .. "3 shape comments updated", vim.log.levels.INFO), "one-line notes")
   ok(#vim.api.nvim_buf_get_extmarks(buf, apply.ns_flash, 0, -1, {}) > 0, "changed lines flashed")
   undo(buf)
   eq(lines(buf), orig, "u restores the original exactly")
@@ -196,6 +195,15 @@ test("virtual text on the right lines for the example model", function()
     [22] = { "→ [10]", "WbShape" },
   })
   eq(vim.diagnostic.get(buf, { namespace = render.ns }), {})
+  -- aligned: forward shapes start where the "# [..]" comments do, layer hints one column apart
+  local function col(l)
+    local m = vim.api.nvim_buf_get_extmarks(buf, render.ns_vt, { l - 1, 0 }, { l - 1, -1 }, { details = true })[1]
+    return #lines(buf)[l] + 1 + #m[4].virt_text[1][1]
+  end
+  local hash = lines(buf)[15]:find("#", 1, true) - 1
+  eq(col(20), hash, "forward shape column")
+  eq(col(22), hash, "forward shape column")
+  eq(col(9), col(12), "layer hint column")
 end)
 
 test("virtual text for every forward line without a correct comment", function()
