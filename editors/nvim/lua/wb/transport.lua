@@ -13,13 +13,18 @@
 --
 -- run(request, callback) never blocks; the callback runs on the main loop.
 --
--- Today the only transport spawns the `wb` CLI with --stdin. The step-4 server will offer
--- a long-lived process (no torch import per call). A server transport is a table with the
--- same run(request, callback) that sends the request over HTTP/WebSocket instead, installed
--- with require("wb.transport").use(t) or setup({ transport = t }). The server's pushed
--- {"type":"model", code, version} messages are not requests; they go to
--- require("wb").receive_model{ file = ..., code = ..., version = ... }, which applies them to
--- the open buffer through the same minimal-hunk apply as :Wb edits.
+-- Two built-in transports, picked by config.options.transport:
+--   "auto" (default)  a running `wb serve` for the buffer's file (found through its
+--                     .wb/server.json, see transport_server.lua), else the CLI below
+--   "server"          only the server; an error if there is none
+--   "cli"             spawn `wb <cmd> --stdin -f <file> --json` per request (imports torch each time)
+-- or any table with the same run(request, callback), installed with
+-- require("wb.transport").use(t) or setup({ transport = t }).
+-- Requests also carry modified = <buffer has unsaved changes> and buf = <bufnr>; responses
+-- may say via = "server" | "cli". The server's pushed {"type":"model", code, version}
+-- messages are not requests; they go to require("wb").on_remote_model(...) and from there,
+-- when the buffer has no unsaved changes, to receive_model(), which applies them through
+-- the same minimal-hunk apply as :Wb edits.
 local config = require("wb.config")
 
 local M = {}
@@ -104,14 +109,32 @@ end
 
 local current
 
---- Install a transport (a table with run(req, cb)); nil goes back to the CLI.
+--- Install a transport (a table with run(req, cb)); nil goes back to config.options.transport.
 function M.use(t)
   current = t
 end
 
+--- The transport setting in effect: a table, or "auto" | "server" | "cli".
+function M.mode()
+  local t = current or config.options.transport
+  if t == nil then
+    return "auto"
+  end
+  return t
+end
+
 function M.run(req, cb)
-  local t = current or config.options.transport or M.cli
-  return t.run(req, cb)
+  local t = M.mode()
+  if type(t) == "table" then
+    return t.run(req, cb)
+  elseif t == "cli" then
+    return M.cli.run(req, function(res)
+      res.via = "cli"
+      cb(res)
+    end)
+  end
+  -- "auto": a running `wb serve` for the file if there is one, else the CLI. "server": only the server.
+  return require("wb.transport_server").run(req, cb, { fallback = t ~= "server" })
 end
 
 return M

@@ -53,10 +53,9 @@ def _paint(text: str, code: str, on: bool) -> str:
     return f"\x1b[{code}m{text}\x1b[0m" if on else text
 
 
-def _print_describe(d: dict, path: str, color: bool) -> None:
-    print(f"{d['class']}  {path}:{d['class_line']}   input {_shape(d['input_shape'])} → "
-          f"output {_shape(d['output_shape'])}   {d['total_params']:,} params")
-    print()
+def _format_describe(d: dict, path: str, color: bool) -> str:
+    out = [f"{d['class']}  {path}:{d['class_line']}   input {_shape(d['input_shape'])} → "
+           f"output {_shape(d['output_shape'])}   {d['total_params']:,} params", ""]
     rows = [("line", "layer", "type", "arguments", "in", "out", "params")]
     for l in d["layers"]:
         args = ", ".join(f"{a['name']}={a['code']}" if a["keyword"] else a["code"] for a in l["args"])
@@ -70,16 +69,19 @@ def _print_describe(d: dict, path: str, color: bool) -> None:
     for r in rows:
         cells = [r[0].rjust(widths[0])] + [c.ljust(w) for c, w in zip(r[1:-1], widths[1:-1])] + \
                 [r[-1].rjust(widths[-1])]
-        print("  ".join(cells).rstrip())
-    print()
-    print("forward")
+        out.append("  ".join(cells).rstrip())
+    out += ["", "forward"]
     w = max((len(f["code"]) for f in d["forward"]), default=0)
     for f in d["forward"]:
-        print(f"  {f['line']:>4}  {f['code'].ljust(w)}   {_shape(f['shape'])}")
+        out.append(f"  {f['line']:>4}  {f['code'].ljust(w)}   {_shape(f['shape'])}")
     if d["error"]:
-        print()
         line = d["error"]["line"]
-        print(_paint(f"error{f' at line {line}' if line else ''}: {d['error']['message']}", "31", color))
+        out += ["", _paint(f"error{f' at line {line}' if line else ''}: {d['error']['message']}", "31", color)]
+    return "\n".join(out) + "\n"
+
+
+def _print_describe(d: dict, path: str, color: bool) -> None:
+    print(_format_describe(d, path, color), end="")
 
 
 def _print_edit(r: EditResult, path: str, dry: bool, color: bool) -> None:

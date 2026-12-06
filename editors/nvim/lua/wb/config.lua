@@ -19,8 +19,10 @@ M.defaults = {
   notify_loading = true, -- say "wb: loading..." once, on the first (slow, torch-importing) run
   arrow = "→",
   float = { border = "rounded" },
-  -- A custom transport table with run(req, callback). See lua/wb/transport.lua.
-  transport = nil,
+  -- "auto": use a running `wb serve` for the file when there is one (instant inspects, live
+  -- sync with the GUI), else spawn the CLI. "server": only the server. "cli": only the CLI.
+  -- Or a custom table with run(req, callback). See lua/wb/transport.lua.
+  transport = "auto",
 }
 
 M.options = vim.deepcopy(M.defaults)

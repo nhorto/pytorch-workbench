@@ -18,6 +18,11 @@ function M.split(code)
   return lines
 end
 
+--- Code as buf_text() would give it once applied (LF, exactly one final newline).
+function M.normalize(code)
+  return table.concat(M.split(code or ""), "\n") .. "\n"
+end
+
 --- The buffer as the text the engine sees.
 function M.buf_text(buf)
   return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") .. "\n"

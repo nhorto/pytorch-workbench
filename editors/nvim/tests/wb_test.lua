@@ -486,6 +486,308 @@ test("transport argv", function()
   config.options.cmd = saved
 end)
 
+test("transport_server: edit bodies and SSE parsing", function()
+  local ts = require("wb.transport_server")
+  eq(ts.edit_body("set", { "conv2.out_channels", "64" }), { op = "set", path = "conv2", param = "out_channels", value = "64" })
+  eq(ts.edit_body("set", { "features.0.out_channels", "(5, 5)" }).path, "features.0")
+  eq(ts.edit_body("set", { "nodot", "1" }), nil)
+  eq(ts.edit_body("remove", { "dropout" }), { op = "remove", path = "dropout" })
+  eq(ts.edit_body("rename", { "fc1", "head" }), { op = "rename", path = "fc1", new_name = "head" })
+  local add = ts.edit_body("add", { "BatchNorm2d", "--after", "conv1", "--name=bn", "--arg", "eps = 1e-3" })
+  eq({ add.op, add.type, add.after, add.name, add.args.eps }, { "add", "BatchNorm2d", "conv1", "bn", "1e-3" })
+  eq(vim.json.encode(ts.edit_body("add", { "ReLU", "--after", "conv1" }).args), "{}")
+  eq(ts.edit_body("add", { "ReLU" }), nil) -- no --after: the CLI gives the usual message
+  eq(ts.edit_body("move", { "dropout", "--after", "fc1" }), { op = "move", path = "dropout", after = "fc1" })
+  local ev = ts.parse_event('event: model\ndata: {"type":"model","code":"x = 1\\n","version":"v"}')
+  eq(ev, { event = "model", data = { type = "model", code = "x = 1\n", version = "v" } })
+  eq(ts.parse_event(": ping"), nil)
+end)
+
+-- A real `wb serve` on a copy of the fixture, as a GUI would have it running ------------------
+
+local srv = {}
+local timings = {}
+
+local function free_port()
+  local tcp = vim.uv.new_tcp()
+  tcp:bind("127.0.0.1", 0)
+  local port = tcp:getsockname().port
+  tcp:close()
+  return port
+end
+
+local function start_server(extra)
+  srv.dir = tmpdir .. "/served"
+  vim.fn.mkdir(srv.dir, "p")
+  srv.path = srv.dir .. "/model.py"
+  srv.json = srv.dir .. "/.wb/server.json"
+  vim.fn.writefile(read(fixture), srv.path)
+  srv.port = free_port()
+  srv.url = "http://127.0.0.1:" .. srv.port
+  srv.log = {}
+  local argv = config.command()
+  vim.list_extend(argv, { "serve", "--port", tostring(srv.port), "-f", srv.path })
+  vim.list_extend(argv, extra or { "--no-token" })
+  local function keep(_, data)
+    if data then
+      table.insert(srv.log, data)
+    end
+  end
+  local start = vim.uv.hrtime()
+  srv.proc = vim.system(argv, { text = true, stdout = keep, stderr = keep })
+  wait(function()
+    return vim.uv.fs_stat(srv.json) ~= nil
+  end, "wb serve to write .wb/server.json (" .. table.concat(srv.log) .. ")", 120000)
+  timings[#timings + 1] = ("wb serve start-up: %.0f ms"):format((vim.uv.hrtime() - start) / 1e6)
+  srv.info = vim.json.decode(table.concat(vim.fn.readfile(srv.json), "\n"))
+end
+
+local function stop_server(signal)
+  if srv.proc then
+    srv.proc:kill(signal or 15)
+    srv.proc:wait(30000)
+    srv.proc = nil
+  end
+end
+
+--- A request from "the GUI": straight to the server with curl, not through the plugin.
+local function gui(method, path, body)
+  local args = { "curl", "-sS", "--noproxy", "*", "-X", method }
+  if srv.info.token ~= vim.NIL and srv.info.token then
+    vim.list_extend(args, { "-H", "X-WB-Token: " .. srv.info.token })
+  end
+  if body then
+    vim.list_extend(args, { "-H", "Content-Type: application/json", "--data-binary", vim.json.encode(body) })
+  end
+  table.insert(args, srv.url .. path)
+  local out = vim.system(args, { text = true }):wait(60000)
+  eq(out.code, 0, "curl " .. path .. ": " .. (out.stderr or ""))
+  return vim.json.decode(out.stdout)
+end
+
+local function server_rec(path)
+  local ts = require("wb.transport_server")
+  return ts.servers[ts.discovery_path(path or srv.path)]
+end
+
+--- Open the served file and wait until the plugin has its live event stream.
+local function open_served()
+  for i = #notes, 1, -1 do -- each server test looks only at its own notifications
+    notes[i] = nil
+  end
+  local buf, path = open(read(fixture), "served/model.py")
+  inspect(buf)
+  wait(function()
+    local rec = server_rec(path)
+    return rec and rec.state == "live" and rec.stream and rec.hello
+  end, "the event stream's hello")
+  return buf, path
+end
+
+local function timed_inspect(buf)
+  local start = vim.uv.hrtime()
+  local st = inspect(buf)
+  return (vim.uv.hrtime() - start) / 1e6, st
+end
+
+test("server: auto transport finds wb serve; inspect is fast", function()
+  start_server()
+  ok(srv.info.url == srv.url and srv.info.token == vim.NIL, vim.inspect(srv.info))
+  local buf = open(read(fixture), "served/model.py")
+  local found
+  wb.server_status(buf, function(rec, msg)
+    found = { rec = rec, msg = msg }
+  end)
+  wait(function()
+    return found ~= nil
+  end, ":Wb server")
+  ok(found.rec, found.msg)
+  eq(found.msg, "wb: connected to " .. srv.url .. " (live sync on)")
+  ok(notified("wb: connected to " .. srv.url), ":Wb server notifies")
+
+  config.options.transport = "cli"
+  local cli_ms, st = timed_inspect(buf)
+  config.options.transport = "auto"
+  eq(st.via, "cli")
+  local cli_vt = vtext(buf)
+
+  local saved_ms
+  saved_ms, st = timed_inspect(buf) -- unmodified: GET /api/model
+  eq(st.via, "server")
+  eq(st.status, "ok")
+  eq(vtext(buf), cli_vt, "same shapes as the CLI")
+
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "# typed, not saved" })
+  local typed_ms
+  typed_ms, st = timed_inspect(buf) -- modified: POST /api/describe with the buffer text
+  eq(st.via, "server")
+  eq(vtext(buf)[23], { "→ [10]", "WbShape" }, "shapes for the unsaved text (one line down)")
+  eq(vim.bo[buf].modified, true, "buffer stays modified")
+  eq(read(srv.path), read(fixture), "file untouched")
+  undo(buf)
+
+  table.insert(timings, ("inspect via CLI: %.0f ms; via server: %.0f ms (saved buffer), %.0f ms (unsaved buffer)")
+    :format(cli_ms, saved_ms, typed_ms))
+  ok(saved_ms < cli_ms and typed_ms < cli_ms, "the server is faster than the CLI")
+end)
+
+test("server: :Wb set changes the buffer as hunks, never the file; :w reaches the server", function()
+  local buf, path = open_served()
+  local orig = lines(buf)
+  local before = seq(buf)
+  vim.cmd("Wb set conv2.out_channels 64")
+  wait(function()
+    return lines(buf)[10]:find("Conv2d(16, 64", 1, true) ~= nil and not wb.state(buf).editing
+  end, ":Wb set via the server")
+  eq(wb.state(buf).via, "server")
+  ok(lines(buf)[12]:find("64 * 6 * 6", 1, true), "fc1 rippled")
+  eq(seq(buf), before + 1, "one undo entry")
+  eq(vim.bo[buf].modified, true)
+  eq(read(path), orig, "the server did not write the file")
+  ok(notified("wb: conv2.out_channels: 32 → 64; ripple fc1.in_features", vim.log.levels.INFO), "notes")
+
+  local seen = {}
+  require("wb.transport_server").on_message = function(_, ev)
+    table.insert(seen, ev)
+  end
+  vim.cmd("silent write")
+  wait(function()
+    for _, ev in ipairs(seen) do
+      if ev.event == "model" and apply.normalize(ev.data.code) == apply.buf_text(buf) then
+        return true
+      end
+    end
+  end, "the server to see the save")
+  require("wb.transport_server").on_message = nil
+  eq(gui("GET", "/api/model").code, apply.buf_text(buf))
+  eq(vim.bo[buf].modified, false)
+  ok(not notified("file changed outside Neovim"), "our own save is not a remote change")
+  undo(buf)
+  vim.cmd("silent write") -- the fixture again, for the next tests
+end)
+
+test("server: a GUI edit lands in the unmodified buffer as hunks; u restores", function()
+  local buf = open_served()
+  local orig = lines(buf)
+  local before = seq(buf)
+  vim.api.nvim_win_set_cursor(0, { 20, 4 })
+  local version = gui("GET", "/api/model").version
+  local res = gui("POST", "/api/edit", { op = "set", path = "conv1", param = "out_channels", value = 8, base_version = version })
+  ok(res.written, vim.inspect(res))
+  wait(function()
+    return lines(buf)[9]:find("Conv2d(1, 8", 1, true) ~= nil
+  end, "the GUI edit in the buffer")
+  eq(lines(buf), apply.split(res.code), "buffer equals the file")
+  eq(seq(buf), before + 1, "one undo step")
+  eq(vim.bo[buf].modified, false, "buffer matches the file")
+  eq(vim.api.nvim_win_get_cursor(0), { 20, 4 }, "cursor stays")
+  ok(#vim.api.nvim_buf_get_extmarks(buf, apply.ns_flash, 0, -1, {}) > 0, "changed lines flashed")
+  -- Neovim took the file's new timestamp: no W11 "changed since editing started" on :checktime.
+  local fired = 0
+  local id = vim.api.nvim_create_autocmd("FileChangedShell", {
+    buffer = buf,
+    callback = function()
+      fired = fired + 1
+      vim.v.fcs_choice = ""
+    end,
+  })
+  vim.cmd("checktime " .. buf)
+  vim.api.nvim_del_autocmd(id)
+  eq(fired, 0, "FileChangedShell after the sync")
+  ok(not notified("file changed outside Neovim"), "no warning for an unmodified buffer")
+  local st = inspect(buf)
+  eq(st.via, "server")
+  ok(vtext(buf)[9][1]:find("→ [8, 28, 28]", 1, true), "shapes follow the GUI edit")
+
+  undo(buf)
+  eq(lines(buf), orig, "u restores the buffer")
+  eq(vim.bo[buf].modified, true)
+  vim.cmd("silent write") -- the user keeps the old code: the server sees that save
+  wait(function()
+    return gui("GET", "/api/model").code == apply.buf_text(buf)
+  end, "the server to see the save")
+end)
+
+test("server: unsaved changes are not clobbered; :Wb sync takes the server's code", function()
+  local buf = open_served()
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "# my unsaved line" })
+  local mine = lines(buf)
+  local version = gui("GET", "/api/model").version
+  local res = gui("POST", "/api/edit", { op = "set", path = "conv1", param = "out_channels", value = 8, base_version = version })
+  wait(function()
+    return notified("wb: file changed outside Neovim (GUI edit); :Wb sync to take it", vim.log.levels.WARN)
+  end, "the warning")
+  eq(lines(buf), mine, "buffer untouched")
+  eq(vim.bo[buf].modified, true)
+
+  local done
+  wb.sync(buf, function(success)
+    done = success
+  end)
+  wait(function()
+    return done ~= nil
+  end, ":Wb sync")
+  eq(done, true)
+  eq(lines(buf), apply.split(res.code), "buffer has the server's code")
+  eq(vim.bo[buf].modified, false)
+  undo(buf)
+  eq(lines(buf), mine, "u brings the unsaved text back")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, read(fixture))
+  vim.cmd("silent write")
+end)
+
+test("server: killing wb serve falls back to the CLI", function()
+  local buf, path = open_served()
+  eq(wb.state(buf).via, "server")
+  stop_server(15)
+  eq(vim.uv.fs_stat(srv.json), nil, "clean shutdown removes .wb/server.json")
+  wait(function()
+    local rec = server_rec(path)
+    return not rec or rec.state == "dead"
+  end, "the plugin to notice the stream ended")
+  local st = inspect(buf)
+  eq(st.via, "cli")
+  eq(st.status, "ok")
+  local msg
+  wb.server_status(buf, function(_, m)
+    msg = m
+  end)
+  wait(function()
+    return msg ~= nil
+  end)
+  ok(msg:find("wb: using the CLI", 1, true), msg)
+end)
+
+test("server: with a token (header file); a stale server.json is ignored", function()
+  start_server({}) -- with a token this time
+  ok(type(srv.info.token) == "string" and #srv.info.token > 10, "token in server.json")
+  local perm = vim.uv.fs_stat(srv.json).mode % 512
+  eq(perm, tonumber("600", 8), "server.json is user-only")
+  local buf = open_served()
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "# unsaved" })
+  local st = inspect(buf) -- POST /api/describe needs the token
+  eq(st.via, "server")
+  eq(st.status, "ok")
+  local r = edit(buf, "remove", { "dropout" })
+  ok(r.ok, "edit with the token")
+  eq(wb.state(buf).via, "server")
+  local header = server_rec().header_file
+  ok(header and vim.uv.fs_stat(header), "token header file")
+
+  stop_server(9) -- no clean shutdown: server.json stays behind with a dead pid
+  ok(vim.uv.fs_stat(srv.json), "stale server.json left behind")
+  wait(function()
+    local rec = server_rec()
+    return not rec or rec.state == "dead"
+  end, "stream end")
+  ok(not vim.uv.fs_stat(header), "header file removed")
+  require("wb.transport_server").shutdown() -- forget what we knew: rediscover from the file
+  st = inspect(buf)
+  eq(st.via, "cli", "a dead pid in server.json means the CLI")
+  eq(st.status, "ok")
+  vim.cmd("silent! %bwipeout!")
+end)
+
 -- ------------------------------------------------------------------------------ runner
 
 function M.run()
@@ -510,6 +812,10 @@ function M.run()
       failed = failed + 1
       out:write(("  FAIL  %s\n%s\n"):format(t.name, err))
     end
+  end
+  stop_server(9)
+  for _, line in ipairs(timings) do
+    out:write("  " .. line .. "\n")
   end
   out:write(("%d tests, %d passed, %d failed\n"):format(#tests, #tests - failed, failed))
   vim.fn.delete(tmpdir, "rf")

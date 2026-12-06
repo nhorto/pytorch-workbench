@@ -1,11 +1,17 @@
-"""Offline tests through the workbench's HTTP and WebSocket entry points."""
+"""Offline tests through the workbench's HTTP, WebSocket and SSE entry points."""
 import codecs
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 pytest.importorskip("fastapi")
-pytest.importorskip("httpx")
+httpx = pytest.importorskip("httpx")
 from starlette.testclient import TestClient, WebSocketDisconnect
 
 from wb.edits import set_arg
@@ -175,7 +181,7 @@ def test_token_and_debug_page(model_file):
     with TestClient(app) as client:
         assert token in client.get("/").text
         base = model(client)["version"]
-        for path in ["edit", "code", "undo", "redo", "revert/x", "train", "runs/x/stop", "runs/x/restore"]:
+        for path in ["describe", "edit", "code", "undo", "redo", "revert/x", "train", "runs/x/stop", "runs/x/restore"]:
             assert client.post(f"/api/{path}", json={}).status_code == 403
         response = client.post("/api/edit", json={**SET, "base_version": base},
                                headers={"X-WB-Token": token})
@@ -248,3 +254,156 @@ def test_move_edit(client, model_file):
     assert result["written"] and any(n["text"].startswith("moved dropout") for n in result["notes"])
     code = model_file.read_text(encoding="utf-8")
     assert code.index("self.fc1 = ") < code.index("self.dropout = ")
+
+
+def sse(response):
+    """(event, data) pairs from a text/event-stream; comments come as ("comment", text)."""
+    event, data = None, []
+    for line in response.iter_lines():
+        if line.startswith(":"):
+            yield "comment", line[1:].strip()
+        elif line == "":
+            if data:
+                yield event or "message", json.loads("\n".join(data))
+            event, data = None, []
+        else:
+            name, _, value = line.partition(":")
+            value = value.removeprefix(" ")
+            if name == "event":
+                event = value
+            elif name == "data":
+                data.append(value)
+
+
+def sse_until(events, predicate):
+    for _ in range(200):
+        item = next(events)
+        if predicate(*item):
+            return item
+    pytest.fail("expected SSE event did not arrive")
+
+
+def test_sse_stream(model_file):
+    with TestClient(create_app(model_file, no_token=True, heartbeat=0.3)) as client:
+        with client.stream("GET", "/api/events") as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+            events = sse(response)
+            kind, hello = next(events)
+            assert kind == "hello" and hello["type"] == "hello"
+            assert hello["model"]["code"] == MODEL and hello["version"] == model(client)["version"]
+
+            code = MODEL + "# saved in an editor\n"
+            model_file.write_bytes(code.encode())
+            _, history = sse_until(events, lambda kind, _: kind == "history")
+            assert history["entry"]["source"] == "external"
+            _, changed = sse_until(events, lambda kind, _: kind == "model")
+            assert changed["source"] == "external" and changed["code"] == code
+            assert changed["model"]["layers"][1]["path"] == "conv2"
+
+            edit(client)  # a GUI edit through the API reaches the stream as well
+            _, gui = sse_until(events, lambda kind, _: kind == "model")
+            assert gui["source"] == "gui" and "nn.Conv2d(16, 64" in gui["code"]
+            assert sse_until(events, lambda kind, _: kind == "comment")[1] == "ping"
+
+
+def test_sse_token(model_file):
+    app = create_app(model_file)
+    token = app.state.token
+    with TestClient(app) as client:
+        assert client.get("/api/events").status_code == 403
+        assert client.get("/api/events?token=wrong").status_code == 403
+        for kwargs in ({"params": {"token": token}}, {"headers": {"X-WB-Token": token}}):
+            with client.stream("GET", "/api/events", **kwargs) as response:
+                assert response.status_code == 200
+                assert next(sse(response))[0] == "hello"
+
+
+def test_describe_posted_code(client, model_file):
+    before = model_file.read_bytes()
+    code = set_arg(MODEL, "conv2", "out_channels", "64").new_code
+    response = client.post("/api/describe", json={"code": code})
+    assert response.is_success, response.text
+    described = response.json()
+    assert described["layers"][1]["out"] == [64, 12, 12]
+    assert described["file"] == str(model_file) and described["error"] is None
+    assert model_file.read_bytes() == before
+    assert client.get("/api/history").json() == []
+
+    same = client.post("/api/describe", json={"code": MODEL, "text": True}).json()
+    assert same["layers"][1]["out"] == [32, 12, 12]
+    assert "forward" in same["text"] and "11,530" in same["text"]
+
+    broken = MODEL.replace("kernel_size=3)", "kernel_size=3", 1)
+    response = client.post("/api/describe", json={"code": broken})
+    assert response.status_code == 422 and "error" in response.json()
+
+
+def test_dry_run_edit_of_posted_code(client, model_file):
+    before = model_file.read_bytes()
+    unsaved = "# typed in the editor, not saved\n" + MODEL
+    result = edit(client, dry_run=True, code=unsaved, base_version=None)
+    assert not result["written"] and result["changed"]
+    assert result["code"] == set_arg(unsaved, "conv2", "out_channels", "64").new_code
+    assert result["code"].startswith("# typed in the editor")
+    assert result["version"] == code_hash(before)
+    assert model_file.read_bytes() == before
+    assert client.get("/api/history").json() == []
+
+    response = client.post("/api/edit", json={**SET, "code": unsaved})
+    assert response.status_code == 422 and "dry run" in response.json()["error"]
+    stale = client.post("/api/edit", json={**SET, "code": unsaved, "dry_run": True, "base_version": "sha256:0"})
+    assert stale.status_code == 409
+    assert client.post("/api/edit", json=SET).status_code == 422  # neither code nor base_version
+    assert model_file.read_bytes() == before
+
+
+def test_discovery_file(model_file, tmp_path):
+    from wb import discovery
+    from wb.server import make_server
+
+    app = create_app(model_file)
+    server = make_server(app, model_file, port=0, log_level="warning")
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    path = model_file.parent / ".wb" / "server.json"
+    try:
+        deadline = time.monotonic() + 120
+        while server.discovery is None and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        info = json.loads(path.read_text(encoding="utf-8"))
+        assert set(info) == {"url", "pid", "token", "file", "started"}
+        assert info["pid"] == os.getpid() and info["token"] == app.state.token
+        assert info["file"] == str(model_file.resolve())
+        assert info["url"].startswith("http://127.0.0.1:") and not info["url"].endswith(":0")
+        if os.name == "posix":
+            assert path.stat().st_mode & 0o077 == 0
+        assert discovery.find(model_file) == info
+        assert discovery.find(tmp_path / "elsewhere" / "model.py") is None  # no server.json there
+        sibling = model_file.parent / "sibling.py"  # same folder, another model
+        sibling.write_text(MODEL, encoding="utf-8")
+        assert discovery.find(sibling) is None
+
+        # An open event stream must not keep the server from shutting down.
+        with httpx.stream("GET", info["url"] + "/api/events", params={"token": info["token"]},
+                          timeout=60) as response:
+            events = sse(response)
+            assert next(events)[0] == "hello"
+            server.should_exit = True
+            assert all(kind == "comment" for kind, _ in events)  # the stream ends
+    finally:
+        server.should_exit = True
+        thread.join(30)
+    assert not thread.is_alive()
+    assert not path.exists()  # removed on a clean shutdown
+
+    # Stale files are ignored: a dead pid, or a live pid with nothing answering.
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    stale = discovery.write(model_file, info["url"], None, pid=dead.pid)
+    assert not discovery.pid_alive(dead.pid) and discovery.pid_alive(os.getpid())
+    assert discovery.find(model_file) is None
+    discovery.write(model_file, info["url"], None)
+    assert discovery.find(model_file, timeout=1) is None
+    assert not discovery.remove(model_file, stale)  # only the writer of the current file removes it
+    assert path.exists()

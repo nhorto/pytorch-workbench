@@ -1,4 +1,4 @@
-"""The local workbench's HTTP and WebSocket API."""
+"""The local workbench's HTTP, WebSocket and Server-Sent Events API."""
 import asyncio
 import difflib
 import hmac
@@ -13,6 +13,7 @@ from typing import Annotated, Literal
 
 from libcst import ParserSyntaxError
 
+from . import discovery
 from .describe import describe
 from .edits import insert_layer, move_layer, remove_layer, rename_layer, set_arg
 from .history import History, Snapshot, VersionConflict
@@ -23,6 +24,7 @@ from .train import TrainConfig
 
 log = logging.getLogger(__name__)
 DEBOUNCE = 0.15
+HEARTBEAT = 15.0  # seconds between SSE keep-alive comments
 EDITS = {"set": set_arg, "add": insert_layer, "remove": remove_layer, "rename": rename_layer,
          "move": move_layer}
 
@@ -102,14 +104,48 @@ class ModelSession:
         snapshot = self.history.observe()
         return {**self.describe(snapshot), "code": snapshot.code, "version": snapshot.version}
 
+    def describe_code(self, code: str, text: bool = False):
+        """describe() of arbitrary code (an unsaved editor buffer). Never touches the file."""
+        from .cli import _format_describe
+
+        code = code.removeprefix("﻿")
+        current = self.history.observe()
+        if code == current.code:
+            result = self.describe(current)
+        else:
+            try:
+                result = clean({**describe(code, **self.options), "file": str(self.path)})
+            except (WorkbenchError, ParserSyntaxError):
+                raise
+            except Exception as exc:
+                result = {"layers": [], "forward": [], "mismatches": [],
+                          "error": {"line": None, "message": str(exc)}, "file": str(self.path)}
+        if text:
+            text = (_format_describe(result, str(self.path), False) if "class" in result
+                    else f"error: {result['error']['message']}\n")
+            result = {**result, "text": text}
+        return result
+
     def edit(self, payload: dict):
-        before = self.history.check(payload.pop("base_version"))
+        code = payload.pop("code", None)
+        base_version = payload.pop("base_version")
         dry_run = payload.pop("dry_run")
         op = payload.pop("op")
         if op == "set":
             payload["value"] = _expression(payload["value"])
         elif op == "add":
             payload["args"] = {key: _expression(value) for key, value in payload["args"].items()}
+        if code is not None:
+            # An editor's buffer, maybe unsaved: preview the edit on that text. The editor applies
+            # the result itself, and the server sees it through the watcher when the user saves.
+            if not dry_run:
+                raise WorkbenchError("an edit of posted code must be a dry run (dry_run: true)")
+            current = self.history.check(base_version)
+            result = EDITS[op](code.removeprefix("﻿"), **payload, **self.options)
+            return {**result.to_dict(), "version": current.version, "written": False}
+        if base_version is None:
+            raise WorkbenchError("base_version is required (or code, for a dry run)")
+        before = self.history.check(base_version)
         result = EDITS[op](before.code, **payload, **self.options)
         if dry_run:
             self.history.check(before.version)
@@ -343,12 +379,16 @@ class Training:
             await asyncio.gather(*(task for _, (task, _) in jobs), return_exceptions=True)
 
 
+def _sse(event: dict) -> str:
+    return f"event: {event.get('type', 'message')}\ndata: {json.dumps(event)}\n\n"
+
+
 def create_app(model_file="model.py", *, token=None, no_token=False, static=None,
-               class_name=None, input_shape=None, open_url=None):
+               class_name=None, input_shape=None, open_url=None, heartbeat=HEARTBEAT):
     """Create an ASGI app for one model. Omitting the token generates a session token."""
     from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
     from fastapi.concurrency import run_in_threadpool
-    from fastapi.responses import HTMLResponse, JSONResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
     from fastapi.staticfiles import StaticFiles
     from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, ValidationError
 
@@ -360,7 +400,16 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
     feed = RunFeed(session.store)
     training = Training(session)
     peers = set()
+    streams = set()  # the SSE subset of peers; uvicorn waits for open responses on shutdown
+    closing = False
     lock = asyncio.Lock()
+
+    def close_streams():
+        """End every SSE response (call on the event loop before the server shuts down)."""
+        nonlocal closing
+        closing = True
+        for queue in streams:
+            queue.put_nowait(None)
 
     def broadcast(event):
         for queue in peers:
@@ -412,6 +461,7 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
         try:
             yield
         finally:
+            close_streams()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -419,6 +469,7 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
 
     app = FastAPI(title="PyTorch Workbench", lifespan=lifespan)
     app.state.token = token
+    app.state.close_streams = close_streams
 
     def authorized(connection):
         if token is None:
@@ -458,9 +509,14 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
         code: str
         base_version: str
 
+    class DescribeBody(BaseModel):
+        code: str
+        text: bool = False
+
     class EditBody(BaseModel):
-        base_version: str
+        base_version: str | None = None
         dry_run: bool = False
+        code: str | None = None
 
     class SetBody(EditBody):
         op: Literal["set"]
@@ -498,6 +554,10 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
     @app.get("/api/model")
     async def model():
         return await work(session.model)
+
+    @app.post("/api/describe", dependencies=protected)
+    async def describe_code(body: DescribeBody):
+        return await work(session.describe_code, body.code, body.text)
 
     @app.post("/api/edit", dependencies=protected)
     async def edit(body: Edit):
@@ -552,13 +612,60 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
                     max_channels: Annotated[int, Query(ge=1)] = 16):
         return await work(session.probe, digit, weights, max_channels)
 
+    @asynccontextmanager
+    async def subscription():
+        """Register a live client: yields its event queue and the `hello` message."""
+        queue = asyncio.Queue()
+        async with lock:
+            try:
+                snapshot = await run_in_threadpool(session.model)
+            except client_errors:
+                # An editor may be replacing the file during the handshake.
+                current = session.history.current
+                snapshot = {**await run_in_threadpool(session.describe, current),
+                            "code": current.code, "version": current.version}
+            flush()
+            peers.add(queue)
+        try:
+            yield queue, {"type": "hello", "version": snapshot["version"], "model": snapshot}
+        finally:
+            peers.discard(queue)
+
+    @app.get("/api/events")
+    async def events(request: Request):
+        """The WebSocket's messages as Server-Sent Events, for clients without a WebSocket
+        (`curl -N`). A comment line every `heartbeat` seconds keeps the connection alive and
+        notices a client that has gone away."""
+        require_token(request)
+
+        async def stream():
+            if closing:
+                return
+            async with subscription() as (queue, hello):
+                streams.add(queue)
+                try:
+                    yield _sse(hello)
+                    while True:
+                        try:
+                            event = await asyncio.wait_for(queue.get(), heartbeat)
+                        except asyncio.TimeoutError:
+                            yield ": ping\n\n"
+                            continue
+                        if event is None:  # the server is shutting down
+                            return
+                        yield _sse(event)
+                finally:
+                    streams.discard(queue)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
     @app.websocket("/api/live")
     async def live(socket: WebSocket):
         if not authorized(socket):
             await socket.close(code=1008)
             return
         await socket.accept()
-        queue = asyncio.Queue()
 
         async def receive():
             while True:
@@ -577,30 +684,20 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
             while True:
                 await socket.send_json(await queue.get())
 
-        async with lock:
+        async with subscription() as (queue, hello):
+            tasks = []
             try:
-                snapshot = await run_in_threadpool(session.model)
-            except client_errors:
-                # An editor may be replacing the file during the handshake.
-                current = session.history.current
-                snapshot = {**await run_in_threadpool(session.describe, current),
-                            "code": current.code, "version": current.version}
-            flush()
-            peers.add(queue)
-        tasks = []
-        try:
-            await socket.send_json({"type": "hello", "version": snapshot["version"], "model": snapshot})
-            tasks = [asyncio.create_task(receive()), asyncio.create_task(send())]
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-        except WebSocketDisconnect:
-            pass
-        finally:
-            peers.discard(queue)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                await socket.send_json(hello)
+                tasks = [asyncio.create_task(receive()), asyncio.create_task(send())]
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            except WebSocketDisconnect:
+                pass
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     frontend = Path(static).resolve() if static is not None else Path(__file__).resolve().parents[2] / "frontend"
     if static is not None or frontend.is_dir():
@@ -616,6 +713,40 @@ def create_app(model_file="model.py", *, token=None, no_token=False, static=None
 
 
 from .server_cli import register  # noqa: E402,F401  (kept for importers of wb.server)
+
+
+def make_server(app, model_file, host="127.0.0.1", port=8765, **config):
+    """A uvicorn server that writes `.wb/server.json` (see discovery.py) once it is listening,
+    with the port it actually got, and removes it again when it shuts down."""
+    import uvicorn
+
+    class Server(uvicorn.Server):
+        discovery = None
+
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started and not self.should_exit:
+                port = self.servers[0].sockets[0].getsockname()[1]
+                address = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+                url = f"http://{f'[{address}]' if ':' in address else address}:{port}"
+                try:
+                    self.discovery = discovery.write(model_file, url, app.state.token)
+                except OSError as exc:
+                    log.warning("Could not write %s: %s", discovery.path_for(model_file), exc)
+
+        async def shutdown(self, sockets=None):
+            app.state.close_streams()  # else uvicorn waits forever for open event streams
+            try:
+                await super().shutdown(sockets=sockets)
+            finally:
+                self.forget()
+
+        def forget(self):
+            if self.discovery is not None:
+                discovery.remove(model_file, self.discovery)
+                self.discovery = None
+
+    return Server(uvicorn.Config(app, host=host, port=port, **config))
 
 
 def serve(args):
@@ -647,5 +778,9 @@ def serve(args):
               file=sys.stderr, flush=True)
     if app.state.token is not None:
         print(f"WB token: {app.state.token}", flush=True)
-    uvicorn.run(app, host=args.host, port=args.port, access_log=False)
+    server = make_server(app, args.file, host=args.host, port=args.port, access_log=False)
+    try:
+        server.run()
+    finally:
+        server.forget()
     return 0

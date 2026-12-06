@@ -76,6 +76,19 @@ function M.is_model_buffer(buf)
   return st.is_model
 end
 
+--- A transport request for the buffer's current text.
+function M.request(buf, cmd, args, json)
+  return {
+    cmd = cmd,
+    args = args,
+    code = apply.buf_text(buf),
+    file = M.file(buf),
+    buf = buf,
+    modified = vim.bo[buf].modified,
+    json = json,
+  }
+end
+
 --- Run `wb inspect` for the buffer and draw the result. Asynchronous; at most one job per
 --- buffer. A result for an older changedtick is dropped.
 --- opts.force: run even if the last result is for the current text. opts.on_done(state).
@@ -101,8 +114,9 @@ function M.refresh(buf, opts)
     loading_said = true
     notify("wb: loading… (the first run imports torch, a few seconds)")
   end
-  transport.run({ cmd = "inspect", code = apply.buf_text(buf), file = M.file(buf) }, function(res)
+  transport.run(M.request(buf, "inspect"), function(res)
     st.busy = false
+    st.via = res.via
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
@@ -197,8 +211,9 @@ function M.edit(buf, cmd, args, cb)
   end
   st.editing = true
   local t = tick(buf)
-  transport.run({ cmd = cmd, args = args, code = apply.buf_text(buf), file = M.file(buf) }, function(res)
+  transport.run(M.request(buf, cmd, args), function(res)
     st.editing = false
+    st.via = res.via
     if not vim.api.nvim_buf_is_valid(buf) then
       return cb(false)
     end
@@ -225,27 +240,19 @@ end
 
 --- Server seam: code pushed by the workbench server ({"type":"model", code, version}) for a
 --- file that is open in a buffer lands here, through the same apply as :Wb edits.
---- msg = { file = path | buf = bufnr, code = string, version = any }. Returns the buffer or nil.
+--- msg = { file = path | buf = bufnr, code = string, version = any, on_disk = bool }.
+--- on_disk = true says `code` is what the file now holds (a server push): the buffer is then
+--- marked unmodified and Neovim takes the file's new timestamp, so neither :checktime nor :w
+--- complains that the file changed. Returns the buffer or nil.
 function M.receive_model(msg)
-  local buf = msg.buf
-  if not buf and msg.file then
-    local want = vim.fs.normalize(vim.fn.fnamemodify(msg.file, ":p"))
-    local win = vim.fn.has("win32") == 1
-    for _, b in ipairs(vim.api.nvim_list_bufs()) do
-      local name = vim.api.nvim_buf_get_name(b)
-      if name ~= "" and vim.api.nvim_buf_is_loaded(b) then
-        local have = vim.fs.normalize(vim.fn.fnamemodify(name, ":p"))
-        if have == want or (win and have:lower() == want:lower()) then
-          buf = b
-          break
-        end
-      end
-    end
-  end
+  local buf = msg.buf or M.find_buf(msg.file)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return nil
   end
   M.apply(buf, msg.code)
+  if msg.on_disk then
+    M.adopt_disk(buf)
+  end
   M.state(buf).version = msg.version
   if config.options.auto then
     M.refresh(buf)
@@ -253,11 +260,136 @@ function M.receive_model(msg)
   return buf
 end
 
+--- The loaded buffer for a file path, or nil.
+function M.find_buf(file)
+  if not file then
+    return nil
+  end
+  local want = vim.fs.normalize(vim.fn.fnamemodify(file, ":p"))
+  local win = vim.fn.has("win32") == 1
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.api.nvim_buf_get_name(b)
+    if name ~= "" and vim.api.nvim_buf_is_loaded(b) then
+      local have = vim.fs.normalize(vim.fn.fnamemodify(name, ":p"))
+      if have == want or (win and have:lower() == want:lower()) then
+        return b
+      end
+    end
+  end
+end
+
+--- The buffer now holds what is on disk: clear 'modified' and let Neovim record the file's
+--- current timestamp without reloading or asking (W11 / "file changed since reading it").
+function M.adopt_disk(buf)
+  vim.bo[buf].modified = false
+  local id = vim.api.nvim_create_autocmd("FileChangedShell", {
+    buffer = buf,
+    callback = function()
+      vim.v.fcs_choice = "" -- nothing to do: the buffer already has the new text
+    end,
+  })
+  vim.api.nvim_buf_call(buf, function()
+    vim.cmd("setlocal noautoread")
+    pcall(vim.cmd, "checktime " .. buf)
+    vim.cmd("set autoread<")
+  end)
+  pcall(vim.api.nvim_del_autocmd, id)
+end
+
+local sources = {
+  gui = "GUI edit",
+  restore = "undo/restore in the workbench",
+  code = "code saved through the server",
+  external = "saved by another program",
+}
+
+--- A `model` message from the server's live stream (the file changed on disk).
+---   msg = { file, code, version, source }
+--- Returns the buffer (or nil if the file isn't open) and what happened:
+---   "same"      the buffer already has this text (e.g. Neovim's own save)
+---   "applied"   the buffer had no unsaved changes: the new code went in as hunks (u undoes it)
+---   "kept"      the buffer has unsaved changes: they are kept, with a warning (:Wb sync)
+function M.on_remote_model(msg)
+  local buf = M.find_buf(msg.file)
+  if not buf or not M.is_model_buffer(buf) then
+    return nil
+  end
+  local st = M.state(buf)
+  local code = apply.normalize(msg.code)
+  if code == apply.buf_text(buf) or code == st.saved_code then
+    -- Nothing new for this buffer: our own save (maybe typed on since), or already synced.
+    st.version, st.remote = msg.version, nil
+    return buf, "same"
+  end
+  if not vim.bo[buf].modified then
+    st.remote, st.saved_code = nil, code
+    M.receive_model({ buf = buf, code = msg.code, version = msg.version, on_disk = true })
+    return buf, "applied"
+  end
+  st.remote = msg
+  if st.warned ~= msg.version then
+    st.warned = msg.version
+    notify(("wb: file changed outside Neovim (%s); :Wb sync to take it"):format(sources[msg.source] or "saved elsewhere"),
+      vim.log.levels.WARN)
+  end
+  return buf, "kept"
+end
+
+--- :Wb sync — take the server's current code into the buffer, unsaved changes or not
+--- (they stay in the undo history: u brings them back). cb(ok) for tests.
+function M.sync(buf, cb)
+  buf = bufnr(buf)
+  cb = cb or function() end
+  local server = require("wb.transport_server")
+  local file = M.file(buf)
+  server.discover(file, function(rec)
+    if not rec then
+      notify("wb: no live wb serve for " .. vim.fs.basename(file) .. "; nothing to sync", vim.log.levels.WARN)
+      return cb(false)
+    end
+    server.http(rec, "GET", "/api/model", nil, function(res)
+      if res.failed or res.status ~= 200 or not res.data or type(res.data.code) ~= "string" then
+        notify("wb sync: " .. (res.failed or ("HTTP " .. tostring(res.status))), vim.log.levels.ERROR)
+        return cb(false)
+      end
+      if not vim.api.nvim_buf_is_valid(buf) then
+        return cb(false)
+      end
+      local st = M.state(buf)
+      local same = apply.normalize(res.data.code) == apply.buf_text(buf)
+      st.remote, st.saved_code = nil, apply.normalize(res.data.code)
+      M.receive_model({ buf = buf, code = res.data.code, version = res.data.version, on_disk = true })
+      notify("wb: synced with " .. rec.url .. (same and " (no changes)" or ""))
+      cb(true)
+    end)
+  end)
+end
+
+--- :Wb server — which transport this buffer uses.
+function M.server_status(buf, cb)
+  buf = bufnr(buf)
+  cb = cb or function() end
+  local file = M.file(buf)
+  if transport.mode() == "cli" then
+    notify('wb: using the CLI (transport = "cli")')
+    return cb(nil)
+  elseif type(transport.mode()) == "table" then
+    notify("wb: using a custom transport")
+    return cb(nil)
+  end
+  local server = require("wb.transport_server")
+  server.discover(file, function(rec)
+    local msg = server.describe_status(file)
+    notify(msg)
+    cb(rec, msg)
+  end)
+end
+
 --- The human `wb inspect` table in a scratch split.
 function M.inspect_split(buf)
   buf = bufnr(buf)
   local file = M.file(buf)
-  transport.run({ cmd = "inspect", code = apply.buf_text(buf), file = file, json = false }, function(res)
+  transport.run(M.request(buf, "inspect", nil, false), function(res)
     if not res.ok then
       return notify("wb inspect: " .. res.error, vim.log.levels.ERROR)
     end
@@ -305,7 +437,7 @@ end
 
 -- :Wb ------------------------------------------------------------------------------------
 
-M.subcommands = { "set", "add", "remove", "rename", "layer", "inspect", "refresh", "toggle" }
+M.subcommands = { "set", "add", "remove", "rename", "layer", "inspect", "refresh", "toggle", "server", "sync" }
 
 local usage = {
   set = ":Wb set conv2.out_channels 64",
@@ -332,6 +464,10 @@ function M.command(fargs)
     return notify("wb: auto " .. (config.options.auto and "on" or "off"))
   elseif sub == "layer" then
     return require("wb.layer").open(buf)
+  elseif sub == "server" then
+    return M.server_status(buf)
+  elseif sub == "sync" then
+    return M.sync(buf)
   elseif sub == "set" then
     if #rest < 2 then
       return notify("usage: " .. usage.set, vim.log.levels.WARN)
@@ -376,12 +512,28 @@ function M.setup(opts)
 
   local group = vim.api.nvim_create_augroup("wb", { clear = true })
   vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = group,
+    callback = function(a)
+      if states[a.buf] then
+        -- What the server's watcher will report back: not a change from somewhere else.
+        local st = states[a.buf]
+        st.saved_code, st.remote = apply.buf_text(a.buf), nil
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
     group = group,
     callback = function(a)
       if config.options.auto then
         M.refresh(a.buf)
       end
+    end,
+  })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      require("wb.transport_server").shutdown()
     end,
   })
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
@@ -401,6 +553,11 @@ function M.setup(opts)
         st.timer:close()
       end
       states[a.buf] = nil
+      -- Its file's event stream is no longer needed (one buffer per file in Neovim).
+      local name = vim.api.nvim_buf_get_name(a.buf)
+      if name ~= "" then
+        require("wb.transport_server").release(M.file(a.buf))
+      end
     end,
   })
   if config.options.auto and vim.v.vim_did_enter == 1 then
