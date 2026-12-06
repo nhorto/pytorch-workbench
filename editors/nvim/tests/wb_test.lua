@@ -176,7 +176,9 @@ test(":Wb add inserts lines, one undo step", function()
   local r = edit(buf, "add", { "BatchNorm2d", "--after", "conv1" })
   ok(r.ok, "edit failed")
   eq(lines(buf), apply.split(r.data.code))
-  eq(#lines(buf), #orig + 2, "layer line and forward line added")
+  eq(#lines(buf), #orig + 1, "one layer line added")
+  eq(lines(buf)[10], "        self.bn1 = nn.BatchNorm2d(16)")
+  ok(lines(buf)[16]:find("self.bn1(self.conv1(x))", 1, true), "forward call wrapped")
   undo(buf)
   eq(lines(buf), orig)
 end)
@@ -282,6 +284,25 @@ test("one job per buffer; debounced TextChanged runs once", function()
     return not wb.state(buf).busy
   end, "idle")
   if not ok_ then
+    error(err, 0)
+  end
+end)
+
+test("auto: opening a model file (BufEnter) draws shapes", function()
+  config.options.auto = true
+  local good, err = pcall(function()
+    local buf = open(read(fixture))
+    wait(function()
+      return vtext(buf)[22] ~= nil
+    end, "shapes after BufEnter")
+    eq(wb.state(buf).runs, 1)
+    eq(wb.status(buf), "wb: [10] 16,330 params")
+  end)
+  config.options.auto = false
+  wait(function()
+    return not wb.state(0).busy
+  end, "idle")
+  if not good then
     error(err, 0)
   end
 end)

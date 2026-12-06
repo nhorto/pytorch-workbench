@@ -1,0 +1,187 @@
+*wb.txt*  pytorch-workbench: shapes inline and model edits for your model.py
+
+==============================================================================
+CONTENTS                                                         *wb-contents*
+
+  1. Introduction ............................ |wb-intro|
+  2. Setup ................................... |wb-setup|
+  3. Inline shapes ........................... |wb-shapes|
+  4. Commands ................................ |wb-commands|
+  5. Configuration ........................... |wb-config|
+  6. Highlights .............................. |wb-highlights|
+  7. Lua API and the server seam ............. |wb-api|
+
+==============================================================================
+1. INTRODUCTION                                                     *wb-intro*
+
+The workbench (`wb`) reads a PyTorch model file and makes small, exact edits
+to it. Your model.py is the source of truth. This plugin sends the text of
+the current buffer to `wb` (with --stdin, so the file on disk is never read
+or written by the engine), draws the shapes that come back, and applies edits
+to the buffer as minimal, undoable changes. You save.
+
+Requires Neovim 0.10+ and a `wb` installation (torch + libcst). No pynvim.
+
+==============================================================================
+2. SETUP                                                            *wb-setup*
+
+With lazy.nvim: >lua
+    {
+      dir = "~/pytorch-workbench/editors/nvim",
+      ft = "python",
+      opts = { cmd = { vim.fn.expand("~/pytorch-workbench/.venv/bin/wb") } },
+    }
+<
+By hand: >lua
+    vim.opt.runtimepath:append(vim.fn.expand("~/pytorch-workbench/editors/nvim"))
+    require("wb").setup({ cmd = { vim.fn.expand("~/pytorch-workbench/.venv/bin/wb") } })
+<
+The plugin is active in buffers whose 'filetype' is in `filetypes` (python)
+and that contain a class deriving from an nn.Module.
+
+==============================================================================
+3. INLINE SHAPES                                                   *wb-shapes*
+
+`wb inspect` runs asynchronously on |BufEnter|, |BufWritePost| and, after
+`debounce_ms` of quiet, on |TextChanged| and |TextChangedI|. It never blocks
+typing. Only one job runs per buffer; a request made meanwhile is queued, and
+a result for text that has changed since (|b:changedtick|) is dropped.
+
+Each run starts Python and imports torch, which takes a few seconds the first
+time. "wb: loading…" is shown once.
+
+What is drawn:
+  - forward() lines: the output shape as virtual text, e.g. `→ [32, 12, 12]`.
+    Lines with a correct `# [..]` comment are skipped; a stale comment gets
+    the shape in |hl-WbShapeStale|.
+  - __init__ layer lines: in → out shape and the parameter count.
+  - Size mismatches and errors: |vim.diagnostic| entries in the "wb"
+    namespace, at the failing line and at the layer's definition, with the
+    `:Wb set` that fixes it. A syntax error while typing shows as one
+    diagnostic; the shapes from the last good run stay.
+
+==============================================================================
+4. COMMANDS                                                      *wb-commands*
+
+                                                                         *:Wb*
+:Wb [inspect]           Open the `wb inspect` table for the buffer in a
+                        scratch split. `q` closes it.
+
+:Wb set {layer}.{param} {value}                                     *:Wb-set*
+                        Set a constructor argument. {value} is Python and
+                        may contain spaces: `:Wb set conv1.kernel_size (5, 5)`.
+                        Layers that depend on it follow (the ripple) and the
+                        `# [..]` shape comments are refreshed.
+
+:Wb add {Type} --after {layer} [--name {name}] [--arg {k}={v}] ...  *:Wb-add*
+                        Add a torch.nn layer after another one.
+
+:Wb remove {layer}                                               *:Wb-remove*
+                        Remove a layer and its call in forward().
+
+:Wb rename {layer} {new}                                         *:Wb-rename*
+                        Rename `self.{layer}` everywhere in the class.
+
+:Wb layer                                                         *:Wb-layer*
+                        Float for the layer defined or called on the cursor
+                        line: type, in/out shapes, parameter count and every
+                        constructor argument (defaults dimmed).
+                        <CR> or e   change the argument under the cursor
+                                    (asks with |vim.ui.input()|, then :Wb set)
+                        q or <Esc>  close
+
+:Wb refresh             Run inspect now.
+
+:Wb toggle              Turn automatic inspect on or off.
+
+All commands complete with <Tab>: subcommands, layer paths, `layer.param`
+names (all constructor parameters), the current value, torch.nn types and
+the --after / --arg arguments of :Wb add.
+
+How edits are applied                                               *wb-apply*
+The engine returns the whole new file. The plugin diffs it against the
+buffer (|vim.diff()|, line indices) and replaces only the changed hunks,
+bottom-up, with |nvim_buf_set_lines()|, in one undo block. So |u| reverts the
+complete edit, and marks, extmarks and the cursor outside the changed lines
+stay where they were. The changed lines flash (|hl-WbFlash|) and the edit's
+notes are shown in one |vim.notify()|. The file is not written. If the buffer
+changes while an edit is running, the result is not applied.
+
+==============================================================================
+5. CONFIGURATION                                                   *wb-config*
+
+Defaults: >lua
+    require("wb").setup({
+      cmd = { "wb" },        -- list, or "/path/to/python" (adds -m wb.cli),
+                             -- or "/path/to/wb"
+      auto = true,           -- inspect automatically
+      debounce_ms = 300,
+      filetypes = { "python" },
+      input = nil,           -- input shape without batch, e.g. "1,28,28"
+      class = nil,           -- model class, if the file has several
+      virtual_text = true,   -- shapes on forward() lines
+      layer_hints = true,    -- shapes and params on __init__ lines
+      diagnostics = true,
+      flash_ms = 1500,
+      notify_loading = true,
+      arrow = "→",
+      float = { border = "rounded" },
+      transport = nil,       -- see |wb-api|
+    })
+<
+==============================================================================
+6. HIGHLIGHTS                                                  *wb-highlights*
+
+All are defined with `default = true`, so your colorscheme or config wins.
+
+  *hl-WbShape*        shape virtual text (Comment)
+  *hl-WbShapeStale*   shape where the `# [..]` comment is wrong
+                    (DiagnosticVirtualTextWarn)
+  *hl-WbLayer*        layer hints on __init__ lines (Comment)
+  *hl-WbFlash*        lines just changed by an edit (IncSearch)
+  *hl-WbFloatTitle*   `:Wb layer` title (Title)
+  *hl-WbFloatLabel*   `:Wb layer` labels (Comment)
+  *hl-WbFloatDefault* `:Wb layer` arguments left at their default (Comment)
+
+==============================================================================
+7. LUA API AND THE SERVER SEAM                                        *wb-api*
+
+require("wb").setup({opts})                                       *wb.setup()*
+
+require("wb").refresh({buf}, {opts})                            *wb.refresh()*
+    Run inspect for {buf} (0: current). {opts}.force runs even if the last
+    result is for the current text; {opts}.on_done(state) is called after.
+
+require("wb").edit({buf}, {cmd}, {args}, {cb})                     *wb.edit()*
+    Run "set", "add", "remove" or "rename" with {args} (a list, as on the
+    command line) and apply the result. {cb}(ok, result).
+
+require("wb").apply({buf}, {code})                                *wb.apply()*
+    Put {code} into {buf} as minimal hunks in one undo step and flash the
+    changed lines (|wb-apply|). Returns the changed line ranges.
+
+require("wb").receive_model({msg})                        *wb.receive_model()*
+    For code pushed by the workbench server, `{"type":"model", code,
+    version}`: {msg} is { file = path (or buf = bufnr), code = ..., version =
+    ... }. Finds the loaded buffer for the file and applies the code with
+    |wb.apply()|. Returns the buffer, or nil if the file is not open.
+
+require("wb").status({buf})                                      *wb.status()*
+    A short string for a statusline: "wb: loading…", "wb: error" or
+    "wb: [10] 16,330 params".
+
+Transport                                                       *wb-transport*
+Everything that talks to the engine goes through lua/wb/transport.lua. A
+request is >lua
+    { cmd = "inspect", args = { ... }, code = "<buffer>", file = "/abs/x.py",
+      json = true }
+<and the callback gets { ok = true, data = <the CLI's JSON> } (or text, for
+json = false) or { ok = false, error = "..." }, on the main loop.
+
+The default transport spawns `wb ... --stdin` per request. A long-lived
+server can replace it with any table that has the same run(req, cb): >lua
+    require("wb.transport").use({ run = function(req, cb) ... end })
+<or setup({ transport = ... }). The server's pushed edits go to
+|wb.receive_model()|. The WebSocket client is not part of the plugin yet.
+
+ vim:tw=78:ts=8:ft=help:norl:
